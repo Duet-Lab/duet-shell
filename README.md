@@ -1,6 +1,6 @@
 # Duet Shell
 
-Part of Duet, a human–AI operating environment (since 2025). See [Duet](https://github.com/alatyshau/Duet).
+Part of Duet, a human–AI operating environment (since 2025). See [Duet](https://github.com/Duet-Lab/duet).
 
 A desktop app where a person and an AI work together — as a duet. Electron · macOS, Windows, and Linux · MIT.
 
@@ -24,7 +24,7 @@ The rules that agents and people follow here live in one document: [duet-shell-d
 
 This repository is public so you can follow it, not so you can contribute code: outside contributions aren't accepted at this time, so pull requests are closed to everyone but the author. If you're curious where this goes, watch or star it.
 
-What the author is open to right now is conversation: about the idea, the philosophy, and the design of an environment like this. That happens in [Discussions](https://github.com/alatyshau/duet-shell/discussions).
+What the author is open to right now is conversation: about the idea, the philosophy, and the design of an environment like this. That happens in [Discussions](https://github.com/Duet-Lab/duet-shell/discussions).
 
 ---
 
