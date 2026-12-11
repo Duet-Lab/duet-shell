@@ -1,6 +1,6 @@
 import { locate, parseAlphaAddress, type Location } from "./alpha-links";
 import { watch } from "node:fs";
-import { readdir, readFile, stat, realpath } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, sep } from "node:path";
 import {
   defineRpcContract,
@@ -8,6 +8,12 @@ import {
   type BbPluginApi,
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
+import {
+  probeDuetAvailability,
+  toDuetStatusWire,
+  type DuetAvailability,
+  type DuetStatusWire,
+} from "./duet-connection";
 import {
   bindIntentSections,
   createIntentSelection,
@@ -141,9 +147,13 @@ export const rpcContract = defineRpcContract({
   },
   listIntents: {
     input: schema<null>((value) => value === null, "Expected null"),
-    output: schema<{ intents: IntentTab[] }>(
-      (value) => isObjectRecord(value) && Array.isArray(value.intents),
-      "Expected a list of intents",
+    output: schema<{ intents: IntentTab[]; duetStatus: DuetStatusWire }>(
+      (value) =>
+        isObjectRecord(value) &&
+        Array.isArray(value.intents) &&
+        isObjectRecord(value.duetStatus) &&
+        typeof value.duetStatus.state === "string",
+      "Expected a list of intents and Duet status",
     ),
   },
   selectIntent: {
@@ -374,27 +384,50 @@ export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     intentsDir: {
       type: "string",
-      label: "Intents folder (absolute path to the intent YAML files)",
+      label:
+        "Intents folder override (optional absolute path; empty uses DuetData/intents/bb)",
       default: "",
     },
   });
-  // The folder is read once per load; a changed value takes effect on reload.
-  const { intentsDir } = await settings.get();
-  settings.onChange((next, previous) => {
-    if (next.intentsDir !== previous.intentsDir) {
-      bb.log.warn("intentsDir changed; run `bb plugin reload duet-shell` to apply it.");
-    }
+  let { intentsDir: intentsDirOverride } = await settings.get();
+  let availability: DuetAvailability = await probeDuetAvailability({
+    intentsDirOverride,
   });
-  if (!isAbsolute(intentsDir)) {
+  const trimmedOverride = intentsDirOverride.trim();
+  if (trimmedOverride !== "" && !isAbsolute(trimmedOverride)) {
     bb.status.needsConfiguration(
-      "Set the intents folder: `bb plugin config duet-shell set intentsDir <absolute path>`.",
+      availability.state === "not-installed"
+        ? availability.message
+        : "The intentsDir setting in duet-shell must be an absolute path.",
     );
-    return;
   }
 
+  let onSettingChanged: (() => void) | null = null;
+  settings.onChange((next, previous) => {
+    if (next.intentsDir !== previous.intentsDir) {
+      intentsDirOverride = next.intentsDir;
+      onSettingChanged?.();
+    }
+  });
+
   const selection = createIntentSelection();
-  const resolveIntentRoot = createIntentRootResolver(intentsDir);
+  const resolveIntentRoot = createIntentRootResolver(
+    () => (availability.state === "ready" ? availability.intentsDir : "/"),
+    () =>
+      availability.state === "ready"
+        ? availability.mcpUrl
+        : "http://127.0.0.1:19680/mcp",
+  );
+  const requireDuetReady = () => {
+    if (availability.state !== "ready") {
+      throw new experimental_PluginRpcRefusal({
+        code: "conflict",
+        message: availability.message,
+      });
+    }
+  };
   const getProjectRoot = async (intentId?: string) => {
+    requireDuetReady();
     const intent = selection.get(intentId);
     if (intentId !== undefined && !intent) {
       throw new experimental_PluginRpcRefusal({
@@ -404,17 +437,28 @@ export default async function plugin(bb: BbPluginApi) {
     }
     return intent?.path ? resolveIntentRoot(intent.path) : null;
   };
-  let refresh: Promise<IntentTab[]> | undefined;
+
+  let refresh:
+    | Promise<{ intents: IntentTab[]; duetStatus: DuetStatusWire }>
+    | undefined;
   const refreshIntents = () =>
     (refresh ??= (async () => {
-      const intents = await readIntents(intentsDir);
+      availability = await probeDuetAvailability({ intentsDirOverride });
+      const duetStatus = toDuetStatusWire(availability);
+      if (availability.state !== "ready") {
+        selection.refresh([]);
+        return { intents: [], duetStatus };
+      }
+      await mkdir(availability.intentsDir, { recursive: true });
+      const intents = await readIntents(availability.intentsDir);
       const tabs = await bindIntentSections(intents, bb.sdk.threadSections);
-      return selection.refresh(tabs);
+      return { intents: selection.refresh(tabs), duetStatus };
     })().finally(() => {
       refresh = undefined;
     }));
 
   bb.events.on("thread.created", async ({ thread }) => {
+    if (availability.state !== "ready") return;
     const sectionId = selection.sectionForNewThread(thread);
     if (sectionId !== null) {
       await bb.sdk.threads.update({ threadId: thread.id, sectionId });
@@ -423,6 +467,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     async alphaTarget({ intentId, address }) {
+      requireDuetReady();
       const tab = selection.get(intentId);
       const link = parseAlphaAddress(address);
       if (!link || !tab?.path || link.root !== tab.path || !tab.bbProjectId)
@@ -439,11 +484,13 @@ export default async function plugin(bb: BbPluginApi) {
         location: link.selector ? locate(link.selector, await readFile(absolutePath,"utf8")) : null };
     },
     async listRootFiles() {
+      if (availability.state !== "ready") return { files: [] };
       const root = await getProjectRoot();
       const entries = root === null ? [] : await listDirectory(root, "");
       return { files: entries.map(({ name, kind }) => ({ name, kind })) };
     },
     async listDirectory({ path, intentId }) {
+      if (availability.state !== "ready") return { entries: [] };
       const root = await getProjectRoot(intentId);
       return { entries: root === null ? [] : await listDirectory(root, path) };
     },
@@ -458,9 +505,14 @@ export default async function plugin(bb: BbPluginApi) {
       return readWorkspaceFile(root, path);
     },
     async listIntents() {
-      return { intents: await refreshIntents() };
+      return refreshIntents();
     },
     selectIntent({ intentId }) {
+      if (availability.state !== "ready" && intentId === null) {
+        selection.select(null);
+        return null;
+      }
+      requireDuetReady();
       if (!selection.select(intentId)) {
         throw new experimental_PluginRpcRefusal({
           code: "not_found",
@@ -472,6 +524,9 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.http.route("GET", "/asset", async (context) => {
+    if (availability.state !== "ready") {
+      return new Response("Duet unavailable", { status: 503 });
+    }
     const params = new URL(context.req.url).searchParams;
     const rawPath = params.get("path") ?? "";
     if (!rawPath.trim()) {
@@ -506,14 +561,76 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.background.service("workspace-watcher", {
     async start(signal) {
+      let watcher: ReturnType<typeof watch> | null = null;
+      let watchedDir: string | null = null;
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const closeWatcher = () => {
+        if (watcher !== null) {
+          watcher.close();
+          watcher = null;
+        }
+        watchedDir = null;
+      };
+
+      const scheduleCheck = () => {
+        if (signal.aborted || debounceTimer !== null) return;
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          void emitIfChanged().catch(() => {});
+        }, WATCH_DEBOUNCE_MS);
+      };
+
+      const syncWatcher = async (next: DuetAvailability) => {
+        if (next.state !== "ready") {
+          closeWatcher();
+          return;
+        }
+        if (watchedDir === next.intentsDir && watcher !== null) return;
+        closeWatcher();
+        try {
+          await mkdir(next.intentsDir, { recursive: true });
+          const nextWatcher = watch(
+            next.intentsDir,
+            { recursive: true },
+            (_eventType, filename) => {
+              if (typeof filename === "string" && isIgnoredWatchPath(filename)) {
+                return;
+              }
+              scheduleCheck();
+            },
+          );
+          nextWatcher.on("error", () => {
+            // Polling fallback keeps running if FSEvents reports an error.
+          });
+          watcher = nextWatcher;
+          watchedDir = next.intentsDir;
+        } catch {
+          closeWatcher();
+        }
+      };
+
       // The SDK can make loopback calls only after BB starts listening.
       await refreshIntents();
       if (signal.aborted) return;
+      await syncWatcher(availability);
       // Wake already-mounted frontends after initial configuration or a backend reload.
       bb.realtime.publish(WORKSPACE_CHANGED_CHANNEL, { ts: Date.now() });
+
       const computeDigest = async () => {
+        const wasReady = availability.state === "ready";
+        const next = await probeDuetAvailability({ intentsDirOverride });
+        availability = next;
+        await syncWatcher(next);
+        if (next.state !== "ready") {
+          selection.refresh([]);
+          return JSON.stringify([next.state, next.message]);
+        }
+        if (!wasReady) {
+          await refreshIntents();
+        }
         const [intents, project] = await Promise.all([
-          computeWorkspaceDigest(intentsDir),
+          computeWorkspaceDigest(next.intentsDir),
           (async () => {
             try {
               const root = await getProjectRoot();
@@ -523,11 +640,10 @@ export default async function plugin(bb: BbPluginApi) {
             }
           })(),
         ]);
-        return JSON.stringify([intents, project]);
+        return JSON.stringify([next.state, next.intentsDir, intents, project]);
       };
-      let lastDigest = await computeDigest();
-      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+      let lastDigest = await computeDigest();
       let checking = false;
       const emitIfChanged = async () => {
         if (signal.aborted || checking) return;
@@ -543,32 +659,9 @@ export default async function plugin(bb: BbPluginApi) {
         }
       };
 
-      const scheduleCheck = () => {
-        if (signal.aborted || debounceTimer !== null) return;
-        debounceTimer = setTimeout(() => {
-          debounceTimer = null;
-          void emitIfChanged().catch(() => {});
-        }, WATCH_DEBOUNCE_MS);
+      onSettingChanged = () => {
+        void emitIfChanged().catch(() => {});
       };
-
-      let watcher: ReturnType<typeof watch> | null = null;
-      try {
-        watcher = watch(
-          intentsDir,
-          { recursive: true },
-          (_eventType, filename) => {
-            if (typeof filename === "string" && isIgnoredWatchPath(filename)) {
-              return;
-            }
-            scheduleCheck();
-          },
-        );
-        watcher.on("error", () => {
-          // Polling fallback keeps running if FSEvents reports an error.
-        });
-      } catch {
-        watcher = null;
-      }
 
       const pollTimer = setInterval(() => {
         void emitIfChanged().catch(() => {});
@@ -584,9 +677,10 @@ export default async function plugin(bb: BbPluginApi) {
         });
       });
 
+      onSettingChanged = null;
       clearInterval(pollTimer);
       if (debounceTimer !== null) clearTimeout(debounceTimer);
-      watcher?.close();
+      closeWatcher();
     },
   });
 }

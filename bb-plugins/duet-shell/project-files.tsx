@@ -7,7 +7,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import type { WorkspaceEntry, rpcContract } from "./server";
-import { useActiveIntent } from "./active-intent";
+import { useActiveIntent, useDuetReady } from "./active-intent";
 import { WEB_SITES, intentFileSubPath, useActiveMainView } from "./workspace-viewers";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -260,6 +260,7 @@ function ProjectFiles({ intentId, rootPath }: { intentId: string; rootPath: stri
 }
 
 function SidebarExtraSections() {
+  const duetReady = useDuetReady();
   const intent = useActiveIntent();
   const navigate = useBbNavigate();
   const activeView = useActiveMainView();
@@ -269,6 +270,8 @@ function SidebarExtraSections() {
     },
     [navigate],
   );
+
+  if (!duetReady) return null;
 
   const activeSiteId = activeView?.kind === "web" ? activeView.id : null;
 

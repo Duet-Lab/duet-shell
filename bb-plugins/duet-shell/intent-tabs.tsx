@@ -7,7 +7,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
-import { publishActiveIntent } from "./active-intent";
+import { publishActiveIntent, publishDuetReady } from "./active-intent";
+import type { DuetStatusWire } from "./duet-connection";
 import type { IntentTab } from "./intent-sections";
 import type { rpcContract } from "./server";
 
@@ -331,12 +332,51 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   flex: 1 0 12px;
   align-self: stretch;
 }
+[data-duet-intent-tabs-bar] .dit-offline {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  color: var(--dit-ink);
+}
+[data-duet-intent-tabs-bar] .dit-offline-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #d97706;
+  flex: none;
+}
+[data-duet-intent-tabs-bar] .dit-offline-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-duet-intent-tabs-bar] .dit-retry {
+  flex: none;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--dit-sep);
+  background: transparent;
+  color: var(--dit-ink);
+  font: inherit;
+  cursor: pointer;
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+[data-duet-intent-tabs-bar] .dit-retry:hover {
+  background: var(--dit-hover);
+}
 `;
 }
 
 function IntentTabsBar() {
   const rpc = useRpc<typeof rpcContract>();
   const [intents, setIntents] = useState<IntentTab[] | null>(null);
+  const [duetStatus, setDuetStatus] = useState<DuetStatusWire | null>(null);
   const [storedActiveId, setStoredActiveId] = useState<string | null>(
     readInitialActiveIntentId,
   );
@@ -349,10 +389,19 @@ function IntentTabsBar() {
   const loadIntents = useCallback(() => {
     rpc.call("listIntents").then(
       (result) => {
-        setIntents(result.intents);
+        setDuetStatus(result.duetStatus);
+        if (result.duetStatus.state === "ready") {
+          publishDuetReady(true);
+          setIntents(result.intents);
+        } else {
+          publishDuetReady(false);
+          publishActiveIntent(null);
+          setActiveId(null);
+          setIntents([]);
+        }
       },
       () => {
-        // Keep last known intents on transient RPC failure.
+        // Keep last known state on transient plugin RPC transport hiccup.
       },
     );
   }, [rpc]);
@@ -372,17 +421,22 @@ function IntentTabsBar() {
 
   useRealtime(WORKSPACE_CHANGED_CHANNEL, loadIntents);
 
-  const tabs = intents ?? [];
-  const requestedId =
-    tabs.find(({ id }) => id === storedActiveId)?.id ??
-    // Older versions saved the file stem rather than the full filename.
-    tabs.find(({ id }) => id.replace(/\.(?:ya?ml)$/i, "") === storedActiveId)?.id ??
-    tabs[0]?.id ??
-    null;
-  const activeColor = tabs.find(({ id }) => id === activeId)?.color ?? null;
+  const duetUnavailable =
+    duetStatus !== null && duetStatus.state !== "ready" ? duetStatus : null;
+  const tabs = duetUnavailable ? [] : (intents ?? []);
+  const requestedId = duetUnavailable
+    ? null
+    : (tabs.find(({ id }) => id === storedActiveId)?.id ??
+      // Older versions saved the file stem rather than the full filename.
+      tabs.find(({ id }) => id.replace(/\.(?:ya?ml)$/i, "") === storedActiveId)?.id ??
+      tabs[0]?.id ??
+      null);
+  const activeColor = duetUnavailable
+    ? null
+    : (tabs.find(({ id }) => id === activeId)?.color ?? null);
 
   useEffect(() => {
-    if (intents === null) return;
+    if (intents === null || duetUnavailable !== null) return;
     let superseded = false;
     // Serial writes cannot arrive out of order on rapid clicks. Change the
     // visible section only once the server will file new threads there.
@@ -401,7 +455,7 @@ function IntentTabsBar() {
     return () => {
       superseded = true;
     };
-  }, [rpc, intents, requestedId]);
+  }, [rpc, intents, requestedId, duetUnavailable]);
 
   const handleSelect = (id: string) => {
     if (id === requestedId) {
@@ -414,57 +468,71 @@ function IntentTabsBar() {
   return (
     <>
       <style>{shellCss(mac, fullScreen, activeColor)}</style>
-      <style>{inactiveSectionsCss(tabs, activeId)}</style>
+      <style>{duetUnavailable ? "" : inactiveSectionsCss(tabs, activeId)}</style>
       <div
         data-duet-intent-tabs-bar=""
         data-mac={mac ? "" : undefined}
       >
-        <div className="dit-scroll" role="tablist" aria-label="Intents">
-          {tabs.map((intent, index) => {
-            const isActive = intent.id === activeId;
-            const nextIsActive = tabs[index + 1]?.id === activeId;
-            const hideSeparator =
-              isActive || nextIsActive || index === tabs.length - 1;
-            const ink = pickContrastInk(intent.color);
-            const style: CSSProperties | undefined = intent.color
-              ? ({
-                  "--dit-tab-color": intent.color,
-                  ...(ink ? { "--dit-tab-ink": ink } : {}),
-                } as CSSProperties)
-              : undefined;
+        {duetUnavailable ? (
+          <div className="dit-offline" role="alert">
+            <span className="dit-offline-dot" aria-hidden="true" />
+            <span className="dit-offline-msg" title={duetUnavailable.message}>
+              {duetUnavailable.message}
+            </span>
+            <button type="button" className="dit-retry" onClick={loadIntents}>
+              Retry
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="dit-scroll" role="tablist" aria-label="Intents">
+              {tabs.map((intent, index) => {
+                const isActive = intent.id === activeId;
+                const nextIsActive = tabs[index + 1]?.id === activeId;
+                const hideSeparator =
+                  isActive || nextIsActive || index === tabs.length - 1;
+                const ink = pickContrastInk(intent.color);
+                const style: CSSProperties | undefined = intent.color
+                  ? ({
+                      "--dit-tab-color": intent.color,
+                      ...(ink ? { "--dit-tab-ink": ink } : {}),
+                    } as CSSProperties)
+                  : undefined;
 
-            return (
-              <button
-                key={intent.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                aria-disabled={(isActive && intent.id === requestedId) || undefined}
-                title={intent.fileName}
-                className="dit-tab"
-                style={style}
-                data-intent-id={intent.id}
-                data-active={isActive ? "" : undefined}
-                data-tinted={intent.color ? "" : undefined}
-                data-no-sep={hideSeparator ? "" : undefined}
-                onClick={() => handleSelect(intent.id)}
-              >
-                {intent.emoji ? (
-                  <span className="dit-emoji" aria-hidden="true">
-                    {intent.emoji}
-                  </span>
-                ) : null}
-                <span className="dit-name">{intent.name}</span>
-              </button>
-            );
-          })}
-          <div className="dit-fill" />
-        </div>
-        {selectionFailed ? (
-          <span role="status" style={{ alignSelf: "center" }}>
-            Could not select intent. Try again.
-          </span>
-        ) : null}
+                return (
+                  <button
+                    key={intent.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    aria-disabled={(isActive && intent.id === requestedId) || undefined}
+                    title={intent.fileName}
+                    className="dit-tab"
+                    style={style}
+                    data-intent-id={intent.id}
+                    data-active={isActive ? "" : undefined}
+                    data-tinted={intent.color ? "" : undefined}
+                    data-no-sep={hideSeparator ? "" : undefined}
+                    onClick={() => handleSelect(intent.id)}
+                  >
+                    {intent.emoji ? (
+                      <span className="dit-emoji" aria-hidden="true">
+                        {intent.emoji}
+                      </span>
+                    ) : null}
+                    <span className="dit-name">{intent.name}</span>
+                  </button>
+                );
+              })}
+              <div className="dit-fill" />
+            </div>
+            {selectionFailed ? (
+              <span role="status" style={{ alignSelf: "center" }}>
+                Could not select intent. Try again.
+              </span>
+            ) : null}
+          </>
+        )}
       </div>
     </>
   );
