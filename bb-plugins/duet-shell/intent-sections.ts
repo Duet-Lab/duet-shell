@@ -1,0 +1,86 @@
+export interface IntentDefinition {
+  id: string;
+  fileName: string;
+  bbProjectId?: string;
+  emoji: string;
+  name: string;
+  color: string | null;
+  path: string | null;
+}
+
+export interface IntentTab extends IntentDefinition {
+  sectionId: string;
+}
+
+interface Section {
+  id: string;
+  name: string;
+}
+
+interface ThreadSections {
+  list(): Promise<readonly Section[]>;
+  create(input: { name: string }): Promise<Section>;
+}
+
+export async function bindIntentSections(
+  intents: readonly IntentDefinition[],
+  sections: ThreadSections,
+): Promise<IntentTab[]> {
+  const idsByName = new Map(
+    (await sections.list()).map(({ name, id }) => [name, id]),
+  );
+  const labels = new Set(intents.map(({ name }) => name));
+  const claimedNames = new Set<string>();
+  const tabs: IntentTab[] = [];
+  for (const intent of intents) {
+    let name = intent.name;
+    if (claimedNames.has(name)) {
+      // BB requires unique section names, even when two tabs share a label.
+      name = `${intent.name} (${intent.fileName})`;
+      for (let n = 2; labels.has(name) || claimedNames.has(name); n++) {
+        name = `${intent.name} (${intent.fileName}, ${n})`;
+      }
+    }
+    claimedNames.add(name);
+    const sectionId = idsByName.get(name) ??
+      (await sections.create({ name })).id;
+    tabs.push({ ...intent, sectionId });
+  }
+  return tabs;
+}
+
+export function createIntentSelection() {
+  let tabs: IntentTab[] = [];
+  let activeId: string | null = null;
+
+  return {
+    get(intentId = activeId) {
+      return tabs.find(({ id }) => id === intentId);
+    },
+    refresh(nextTabs: IntentTab[]) {
+      tabs = nextTabs;
+      if (!tabs.some(({ id }) => id === activeId)) activeId = null;
+      return tabs;
+    },
+    select(intentId: string | null) {
+      if (intentId !== null && !tabs.some(({ id }) => id === intentId)) {
+        return false;
+      }
+      activeId = intentId;
+      return true;
+    },
+    sectionForNewThread(thread: {
+      originPluginId: string | null;
+      sectionId: string | null;
+      parentThreadId: string | null;
+    }) {
+      // Keep explicit placement, nesting, and plugin-owned threads intact.
+      if (
+        thread.originPluginId || thread.sectionId || thread.parentThreadId
+      ) {
+        return null;
+      }
+      return tabs.find(({ id }) => id === activeId)?.sectionId ?? null;
+    },
+  };
+}

@@ -1,0 +1,15 @@
+{
+  "name": "duet-shell",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Duet Shell — Duet plugins for BB",
+  "license": "MIT",
+  "scripts": {
+    "setup": "npm --prefix bb-plugins/duet-providers ci && npm --prefix bb-plugins/duet-shell ci",
+    "verify:providers": "npm --prefix bb-plugins/duet-providers run verify",
+    "verify:shell": "npm --prefix bb-plugins/duet-shell run verify",
+    "verify": "npm run verify:providers && npm run verify:shell",
+    "reload": "node scripts/reload-plugin.mjs"
+  }
+}
