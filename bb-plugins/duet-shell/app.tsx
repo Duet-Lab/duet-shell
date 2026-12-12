@@ -2,6 +2,7 @@ import { AlphaSource } from "./alpha-source";
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { IntentTabsOverlay } from "./intent-tabs";
 import { ProjectFilesOverlay } from "./project-files";
+import { UsageGaugesOverlay } from "./usage-gauges";
 import {
   FileViewerPanel,
   WebViewerPanel,
@@ -37,5 +38,10 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({
     id: "intent-tabs",
     component: IntentTabsOverlay,
+  });
+  // Always mounted; renders provider usage gauges into the sidebar footer through a portal.
+  app.slots.experimental_appOverlay({
+    id: "usage-gauges",
+    component: UsageGaugesOverlay,
   });
 });

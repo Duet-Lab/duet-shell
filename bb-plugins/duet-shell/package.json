@@ -9,7 +9,7 @@
   },
   "bb": {
     "name": "Duet Shell",
-    "description": "Intent tabs, Project Files, and alpha-path links for working in Duet.",
+    "description": "Intent tabs, Project Files, alpha-path links, and provider usage gauges for working in Duet.",
     "branding": {
       "icon": "Zap"
     },

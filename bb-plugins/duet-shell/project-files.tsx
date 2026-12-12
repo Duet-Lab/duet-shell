@@ -8,6 +8,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type { WorkspaceEntry, rpcContract } from "./server";
 import { useActiveIntent, useDuetReady } from "./active-intent";
+import { useHostInBbMarkup } from "./sidebar-host";
 import { WEB_SITES, intentFileSubPath, useActiveMainView } from "./workspace-viewers";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -20,49 +21,14 @@ const HOST_ATTRIBUTE = "data-duet-project-files";
 // same scroll area but have no plugin root there.
 const THREAD_LIST_SELECTOR = `[data-sidebar="content"] > [data-bb-plugin]:not([${HOST_ATTRIBUTE}])`;
 
-/** Keeps an element right after the thread list, even when bb remounts the list. */
-function useHostAfterThreadList(): HTMLElement | null {
-  const [host, setHost] = useState<HTMLElement | null>(null);
-
-  useEffect(() => {
-    const element = document.createElement("div");
-    element.setAttribute(HOST_ATTRIBUTE, "");
-    // bb scopes the plugin's styles to these attributes.
-    element.setAttribute("data-bb-plugin-root", "");
-    element.setAttribute("data-bb-plugin", "duet-shell");
-
-    const place = () => {
-      const list = document.querySelector(THREAD_LIST_SELECTOR);
-      if (list === null) return;
-      const isPlaced =
-        element.parentElement === list.parentElement &&
-        (list.compareDocumentPosition(element) &
-          Node.DOCUMENT_POSITION_FOLLOWING) !==
-          0;
-      if (!isPlaced) list.after(element);
-    };
-
-    // The page changes constantly while agents reply: check once per frame at most.
-    let frame: number | null = null;
-    const observer = new MutationObserver(() => {
-      frame ??= requestAnimationFrame(() => {
-        frame = null;
-        place();
-      });
-    });
-
-    place();
-    observer.observe(document.body, { childList: true, subtree: true });
-    setHost(element);
-
-    return () => {
-      observer.disconnect();
-      if (frame !== null) cancelAnimationFrame(frame);
-      element.remove();
-    };
-  }, []);
-
-  return host;
+/** Puts the host right after the thread list. */
+function placeAfterThreadList(element: HTMLElement): void {
+  const list = document.querySelector(THREAD_LIST_SELECTOR);
+  if (list === null) return;
+  const isPlaced =
+    element.parentElement === list.parentElement &&
+    (list.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  if (!isPlaced) list.after(element);
 }
 
 interface DirectoryTreeRowsProps {
@@ -326,6 +292,6 @@ function SidebarExtraSections() {
 }
 
 export function ProjectFilesOverlay() {
-  const host = useHostAfterThreadList();
+  const host = useHostInBbMarkup("div", HOST_ATTRIBUTE, placeAfterThreadList);
   return host === null ? null : createPortal(<SidebarExtraSections />, host);
 }
