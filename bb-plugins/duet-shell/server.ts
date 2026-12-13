@@ -1,9 +1,12 @@
+import { agentWorkspace } from "./agent-target";
+import { createDuetCli, tabInstructions } from "./duet-spawn";
 import { locate, parseAlphaAddress, type Location } from "./alpha-links";
 import { watch } from "node:fs";
 import { mkdir, readdir, readFile, stat, realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, sep } from "node:path";
 import {
   defineRpcContract,
+  PluginCliError,
   experimental_PluginRpcRefusal,
   type BbPluginApi,
   type StandardSchemaV1,
@@ -217,7 +220,9 @@ async function readIntents(intentsDir: string): Promise<IntentDefinition[]> {
       return {
         id: fileName,
         fileName,
-        bbProjectId: fields.bbProjectId,
+        // BB rejects the entire RPC response if a property is undefined.
+        ...(fields.bbProjectId ? { bbProjectId: fields.bbProjectId } : {}),
+        ...(fields.ticket ? { ticket: fields.ticket } : {}),
         emoji: fields.emoji ?? "",
         name:
           fields.name?.trim() ||
@@ -456,6 +461,25 @@ export default async function plugin(bb: BbPluginApi) {
     })().finally(() => {
       refresh = undefined;
     }));
+
+  bb.cli.register(createDuetCli(
+    bb.sdk,
+    async () => {
+      const { intents, duetStatus } = await refreshIntents();
+      if (duetStatus.state !== "ready") throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
+      return intents;
+    },
+    async (name) => {
+      if (availability.state !== "ready") throw new PluginCliError(availability.message, { code: "duet_unavailable" });
+      return agentWorkspace(availability.backendUrl,name);
+    },
+  ));
+
+  bb.agents.configure(({ pluginMetadata }) => ({
+    tools: [],
+    skills: [],
+    instructions: tabInstructions(pluginMetadata.tab),
+  }));
 
   bb.events.on("thread.created", async ({ thread }) => {
     if (availability.state !== "ready") return;

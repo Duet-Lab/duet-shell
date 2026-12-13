@@ -2,6 +2,7 @@ export interface IntentDefinition {
   id: string;
   fileName: string;
   bbProjectId?: string;
+  ticket?: string;
   emoji: string;
   name: string;
   color: string | null;
