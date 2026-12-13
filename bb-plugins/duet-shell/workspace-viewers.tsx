@@ -20,6 +20,12 @@ import {
 import { AlphaDocument } from "./alpha-document";
 import { useActiveIntent } from "./active-intent";
 import { intentPages, openNewThread, webAddress, type ViewerPage } from "./intent-pages";
+import {
+  cancelReclaimHostFocus,
+  reclaimHostFocus,
+  type BrowserFocusBridge,
+  type BrowserPageBridge,
+} from "./web-shortcuts";
 import type { WorkspaceFileResult, rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -587,7 +593,7 @@ interface DesktopBrowserState {
   errorText: string | null;
 }
 
-interface DesktopBrowserApi {
+interface DesktopBrowserApi extends BrowserPageBridge, BrowserFocusBridge {
   attach(request: {
     tabId: string;
     threadId: string;
@@ -605,7 +611,7 @@ interface DesktopBrowserApi {
   onState(listener: (state: DesktopBrowserState) => void): () => void;
 }
 
-function getDesktopBrowser(): DesktopBrowserApi | null {
+export function getDesktopBrowser(): DesktopBrowserApi | null {
   if (typeof window === "undefined") return null;
   const desktop = (
     window as unknown as { bbDesktop?: { browser?: DesktopBrowserApi } }
@@ -650,7 +656,7 @@ function normalizeUserUrl(raw: string): string {
   return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
 }
 
-function hasBlockingModalOverlay(): boolean {
+export function hasBlockingModalOverlay(): boolean {
   if (typeof document === "undefined") return false;
   return (
     document.querySelector(
@@ -691,11 +697,15 @@ export function useWebPageTitle({
   };
 }
 
+export function webTabId(intentId: string, siteId: string) {
+  return `duet-shell-web:${encodeURIComponent(intentId)}:${siteId}`;
+}
+
 export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
   const active = useActiveIntent();
   const intentId = decodeIntentSubPath(subPath).intentId ?? active?.id ?? "";
   const { siteId, initialUrl } = resolveSiteFromSubPath(subPath);
-  const tabId = `duet-shell-web:${encodeURIComponent(intentId)}:${siteId}`;
+  const tabId = webTabId(intentId, siteId);
   const page = active?.id === intentId ? intentPages.get(active) : undefined;
   const saved = page?.kind === "web" && page.id === siteId ? webAddress(page.url) : null;
   return <WebViewer key={tabId} tabId={tabId} intentId={intentId} siteId={siteId}
@@ -775,12 +785,14 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
     const initialBounds = measureElementBounds(element);
     lastBoundsRef.current = initialBounds;
 
+    const visible = !hasBlockingModalOverlay();
+    if (visible) cancelReclaimHostFocus();
     desktopBrowser.attach({
       tabId,
       threadId: threadScopeId,
       url: startUrl,
       bounds: initialBounds,
-      visible: !hasBlockingModalOverlay(),
+      visible,
     });
 
     const syncBounds = () => {
@@ -818,12 +830,15 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
       document.removeEventListener("transitionend", syncBounds, true);
       lastBoundsRef.current = null;
       desktopBrowser.setVisible({ tabId, visible: false });
+      reclaimHostFocus(desktopBrowser);
     };
   }, [desktopBrowser, tabId, startUrl]);
 
   useEffect(() => {
     if (desktopBrowser === null) return;
+    if (!isModalOccluding) cancelReclaimHostFocus();
     desktopBrowser.setVisible({ tabId, visible: !isModalOccluding });
+    if (isModalOccluding) reclaimHostFocus(desktopBrowser);
   }, [desktopBrowser, tabId, isModalOccluding]);
 
   const handleSubmitAddress = (event: FormEvent) => {

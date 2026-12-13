@@ -22,7 +22,8 @@ import type { DuetStatusWire } from "./duet-connection";
 import { focusTicket, intentLabel, type IntentTab } from "./intent-sections";
 import { intentPages, intentSubPath, openNewThread } from "./intent-pages";
 import { bindNewThread } from "./new-thread-entry";
-import { useActiveMainView } from "./workspace-viewers";
+import { getDesktopBrowser, hasBlockingModalOverlay, useActiveMainView, webTabId } from "./workspace-viewers";
+import { bindWebShortcuts, reclaimHostFocus } from "./web-shortcuts";
 import {
   desktopPlatform,
   intentTabCommandIds,
@@ -45,11 +46,17 @@ export function visibleIntentTabAt(index: number) {
   return tab?.getClientRects().length ? tab : undefined;
 }
 
-function IntentTabShortcut({ commandId, held }: {
+function IntentTabShortcut({ commandId, held, onBinding }: {
   commandId: string;
   held: IntentModifier | null;
+  onBinding: (commandId: string, shortcut?: string) => void;
 }) {
   const shortcut = useCommandShortcut(commandId);
+  const binding = shortcut?.ariaKeyshortcuts;
+  useLayoutEffect(() => {
+    onBinding(commandId, binding);
+    return () => onBinding(commandId);
+  }, [commandId, binding, onBinding]);
   // Use the actual binding, including user overrides, without BB's hint delay.
   if (shortcut && /^(Meta|Alt)\+/.test(shortcut.ariaKeyshortcuts)) {
     return held && shortcut.ariaKeyshortcuts.startsWith(held + "+")
@@ -440,10 +447,29 @@ function IntentTabsBar() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [selectionFailed, setSelectionFailed] = useState(false);
   const pendingSelection = useRef(Promise.resolve());
-  const mac = desktopPlatform() === "mac";
+  const platform = desktopPlatform();
+  const mac = platform === "mac";
   const fullScreen = useFullScreen(mac);
   const [held, setHeld] = useState<IntentModifier | null>(null);
   useEffect(() => watchIntentModifier(window, setHeld), []);
+
+  const [bindings, setBindings] = useState<Record<string, string | undefined>>({});
+  const modifier = mac ? "Meta" : "Alt";
+  const onBinding = useCallback((commandId: string, shortcut?: string) => {
+    setBindings(previous => previous[commandId] === shortcut
+      ? previous : { ...previous, [commandId]: shortcut });
+  }, []);
+  const guest = viewer?.kind === "web" && viewer.intentId === activeId
+    ? webTabId(viewer.intentId, viewer.id) : null;
+  useEffect(() => {
+    const browser = getDesktopBrowser();
+    if (!browser || !guest || !platform) return;
+    return bindWebShortcuts(browser, guest, modifier, bindings, setHeld, (index) => {
+      const tab = visibleIntentTabAt(index);
+      if (!tab || tab.hasAttribute("data-active")) return;
+      tab.click();
+    }, hasBlockingModalOverlay);
+  }, [guest, platform, modifier, bindings]);
 
   const loadIntents = useCallback(() => {
     rpc.call("listIntents").then(
@@ -533,6 +559,11 @@ function IntentTabsBar() {
     previousId.current = activeId;
     if (!activeIntent || !previous || previous === activeId) return;
     const page = intentPages.restore(activeIntent, threads);
+    if (viewer?.kind === "web" && viewer.intentId === previous && !document.hasFocus()) {
+      const browser = getDesktopBrowser();
+      browser?.setVisible({ tabId: webTabId(previous, viewer.id), visible: false });
+      if (page?.kind !== "web") reclaimHostFocus(browser);
+    }
     if (!page) {
       openNewThread(navigate, activeIntent);
     } else if (page.kind === "thread") {
@@ -541,7 +572,7 @@ function IntentTabsBar() {
       const path = page.kind === "file" ? page.path : page.id;
       navigate.toPluginPanel(page.kind, { subPath: intentSubPath(activeIntent.id, path) });
     }
-  }, [activeId, activeIntent, threads, navigate]);
+  }, [activeId, activeIntent, threads, navigate, viewer]);
 
   const handleSelect = (id: string) => {
     if (id === requestedId) {
@@ -615,7 +646,7 @@ function IntentTabsBar() {
                       </span>
                     ) : null}
                     <span className="dit-name">{intentLabel(intent)}</span>
-                    {commandId && <IntentTabShortcut commandId={commandId} held={held} />}
+                    {commandId && <IntentTabShortcut commandId={commandId} held={held} onBinding={onBinding} />}
                     {isActive && activeTicket ? (
                       <span className="dit-ticket">{activeTicket}</span>
                     ) : null}

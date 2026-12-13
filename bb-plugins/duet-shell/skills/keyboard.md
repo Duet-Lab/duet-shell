@@ -10,6 +10,14 @@ sets no defaults in the browser. BB skips conflicting defaults and keeps
 explicit overrides. Hints appear immediately on Command or Alt and disappear
 on release or window blur.
 
+In Duet Shell's desktop Web Pages viewer, BB routes input to the site rather
+than plugin commands. An isolated page listener handles the same bound
+Command or Alt digits and modifier hints in the top-level document, and hiding
+a focused web page reclaims native keyboard focus for the BB host window so
+subsequent shortcuts and typing work without a mouse click. It does not receive
+events from nested frames. This requires the desktop browser's isolated
+evaluation and page message APIs.
+
 On macOS the default BB thread and pane shortcuts conflict with these
 commands. To reserve Command+1 for the first tab, for example:
 
