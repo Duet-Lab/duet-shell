@@ -1,6 +1,7 @@
 import { AlphaSource } from "./alpha-source";
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
-import { IntentTabsOverlay } from "./intent-tabs";
+import { IntentTabsOverlay, visibleIntentTabAt } from "./intent-tabs";
+import { desktopPlatform, intentTabCommands } from "./intent-tab-commands";
 import { ProjectFilesOverlay } from "./project-files";
 import { UsageGaugesOverlay } from "./usage-gauges";
 import {
@@ -11,6 +12,10 @@ import {
 } from "./workspace-viewers";
 
 export default definePluginApp((app) => {
+  for (const command of intentTabCommands(visibleIntentTabAt, desktopPlatform())) {
+    app.commands.register(command);
+  }
+
   app.slots.fileOpener({ id:"alpha-source", title:"Duet: location in source", extensions:[], component:AlphaSource });
   app.slots.navPanel({
     id: "file-viewer",

@@ -3,7 +3,19 @@ import test from "node:test";
 import {
   bindIntentSections,
   createIntentSelection,
+  intentLabel,
 } from "./intent-sections.ts";
+
+test("tab labels omit only a matching focus ticket prefix without renaming the section", () => {
+  const tab = { name: "LABX01 Studio", ticket: "@LABX01" };
+  equal(intentLabel(tab), "Studio");
+  equal(tab.name, "LABX01 Studio");
+  equal(intentLabel({ name: "@LABX01 Studio", ticket: "LABX01" }), "Studio");
+  equal(intentLabel({ name: "Studio", ticket: "LABX01" }), "Studio");
+  equal(intentLabel({ name: "LABX01 Studio", ticket: "LABX02" }), "LABX01 Studio");
+  equal(intentLabel({ name: "LABX01 Studio" }), "LABX01 Studio");
+  equal(intentLabel({ name: "LABX01", ticket: "LABX01" }), "LABX01");
+});
 
 function intent(fileName: string, name: string) {
   return { id: fileName, fileName, name, emoji: "", color: null, path: null };

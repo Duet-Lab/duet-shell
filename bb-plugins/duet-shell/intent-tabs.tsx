@@ -6,10 +6,21 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  experimental_ShortcutHint as ShortcutHint,
+  experimental_useCommandShortcut as useCommandShortcut,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { publishActiveIntent, publishDuetReady } from "./active-intent";
 import type { DuetStatusWire } from "./duet-connection";
-import type { IntentTab } from "./intent-sections";
+import { focusTicket, intentLabel, type IntentTab } from "./intent-sections";
+import {
+  desktopPlatform,
+  intentTabCommandIds,
+  watchIntentModifier,
+  type IntentModifier,
+} from "./intent-tab-commands";
 import type { rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -18,6 +29,27 @@ const LOCAL_STORAGE_KEY = "duet-shell:active-intent:v1";
 const SESSION_STORAGE_KEY = "duet-shell:window-active-intent:v1";
 const BAR_HEIGHT = 40;
 const MIN_WIDTH_PX = 640;
+
+export function visibleIntentTabAt(index: number) {
+  const tab = document.querySelectorAll<HTMLButtonElement>(
+    '[data-duet-intent-tabs-bar] button[role="tab"]',
+  )[index];
+  return tab?.getClientRects().length ? tab : undefined;
+}
+
+function IntentTabShortcut({ commandId, held }: {
+  commandId: string;
+  held: IntentModifier | null;
+}) {
+  const shortcut = useCommandShortcut(commandId);
+  // Use the actual binding, including user overrides, without BB's hint delay.
+  if (shortcut && /^(Meta|Alt)\+/.test(shortcut.ariaKeyshortcuts)) {
+    return held && shortcut.ariaKeyshortcuts.startsWith(held + "+")
+      ? <kbd aria-hidden="true" className="dit-shortcut">{shortcut.label}</kbd>
+      : null;
+  }
+  return <ShortcutHint shortcut={shortcut} className="dit-shortcut" />;
+}
 
 function inactiveSectionsCss(
   intents: readonly IntentTab[],
@@ -65,19 +97,6 @@ function persistActiveIntentId(id: string): void {
   writeStorage(window.localStorage, LOCAL_STORAGE_KEY, id);
 }
 
-function isMacDesktop(): boolean {
-  const w = window as unknown as { bbDesktop?: unknown };
-  const platform =
-    (navigator as Navigator & { userAgentData?: { platform?: string } })
-      .userAgentData?.platform ??
-    navigator.platform ??
-    "";
-  return (
-    typeof w.bbDesktop !== "undefined" &&
-    /mac/i.test(platform || navigator.userAgent)
-  );
-}
-
 type DesktopWindowState = { isFullScreen: boolean };
 type DesktopWindowApi = {
   getWindowState?(): Promise<DesktopWindowState>;
@@ -106,28 +125,7 @@ function useFullScreen(enabled: boolean): boolean {
   return fullScreen;
 }
 
-/** Picks dark or light ink for a hex tab background so labels stay readable. */
-function pickContrastInk(color: string | null): string | null {
-  if (!color || !color.startsWith("#")) return null;
-  const hex = color.slice(1);
-  let r: number;
-  let g: number;
-  let b: number;
-  if (hex.length === 3) {
-    r = Number.parseInt(hex[0]! + hex[0]!, 16);
-    g = Number.parseInt(hex[1]! + hex[1]!, 16);
-    b = Number.parseInt(hex[2]! + hex[2]!, 16);
-  } else if (hex.length === 6) {
-    r = Number.parseInt(hex.slice(0, 2), 16);
-    g = Number.parseInt(hex.slice(2, 4), 16);
-    b = Number.parseInt(hex.slice(4, 6), 16);
-  } else {
-    return null;
-  }
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  return luminance > 0.58 ? "#1f1f23" : "#f7f7f8";
-}
+const FRAME_INK = "#f7f7f8";
 
 function shellCss(
   mac: boolean,
@@ -135,7 +133,7 @@ function shellCss(
   activeColor: string | null,
 ): string {
   const h = `${BAR_HEIGHT}px`;
-  const leading = !mac
+  const sideInset = !mac
     ? "8px"
     : fullScreen
       ? "0px"
@@ -146,7 +144,34 @@ function shellCss(
 body.bb-app-shell [data-framed] {
   background-color: ${activeColor} !important;
   background-image: none !important;
-  transition: background-color 150ms ease;
+}
+/* Only the window controls sit on the frame. Keep the cards on BB's theme. */
+body.bb-app-shell:has([data-framed]) [data-testid="app-window-title-bar"],
+body.bb-app-shell [data-framed] :is(
+  [data-testid="app-page-header-content-row"][class~="h-(--bb-window-title-bar-height)"],
+  [data-testid="thread-secondary-panel-top-chrome"][class~="h-(--bb-window-title-bar-height)"],
+  [data-sidebar-navigation-placement="rail"],
+  [data-testid="nav-rail-sidebar-body"] + .col-start-1
+) {
+  --foreground: ${FRAME_INK};
+  --sidebar-foreground: var(--foreground);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 85%, transparent);
+  --subtle-foreground: var(--muted-foreground);
+  --state-hover: color-mix(in srgb, var(--foreground) 14%, transparent);
+  --state-active: color-mix(in srgb, var(--foreground) 22%, transparent);
+  color: var(--foreground);
+}
+/* The sidebar divider must stop below the ticket, not run through it. */
+body.bb-app-shell [data-framed] [class~="after:h-(--bb-window-title-bar-height)"]::after {
+  background: transparent;
+}
+body:not(:has([data-framed])) [data-duet-intent-tabs-bar]:has(.dit-ticket)::before {
+  content: "";
+  position: absolute;
+  inset: 100% 0 auto;
+  height: 11px;
+  background: ${activeColor};
+  pointer-events: none;
 }
 `
     : "";
@@ -177,8 +202,8 @@ ${windowFrameCss}
   z-index: 40;
   display: flex;
   align-items: stretch;
-  padding-left: ${leading};
-  padding-right: 10px;
+  /* Mirror the space for window controls so the tabs center on the window. */
+  padding-inline: ${sideInset};
   background: var(--dit-bar);
   font: 500 12px/1 var(--font-sans, Inter, system-ui, sans-serif);
   color: var(--dit-muted);
@@ -197,24 +222,21 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   --dit-active: var(--sidebar);
   --dit-active-tint: var(--surface-recessed, transparent);
 }
-[data-duet-intent-tabs-bar] .dit-scroll {
+[data-duet-intent-tabs-bar] .dit-tabs {
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
-  align-items: flex-end;
-  gap: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
+  display: grid;
+  grid-auto-flow: column;
+  /* Cap long labels first, leaving short tabs at their natural width. */
+  grid-auto-columns: minmax(0, max-content);
+  justify-content: center;
+  align-items: end;
   padding: 0 10px;
 }
-[data-duet-intent-tabs-bar] .dit-scroll::-webkit-scrollbar {
-  display: none;
-}
 [data-duet-intent-tabs-bar] .dit-tab {
+  --dit-inactive: color-mix(in srgb, var(--dit-tab-color) 24%, var(--dit-bar));
   position: relative;
-  flex: 0 1 220px;
-  min-width: 72px;
+  min-width: 0;
   height: 32px;
   display: inline-flex;
   align-items: center;
@@ -254,10 +276,10 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   transition: background-color 120ms ease;
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active])::before {
-  background: color-mix(in oklab, var(--dit-tab-color) 42%, var(--dit-bar));
+  background: var(--dit-inactive);
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active]) {
-  color: color-mix(in oklab, var(--dit-tab-ink, var(--dit-ink)) 72%, transparent);
+  color: var(--dit-ink);
 }
 [data-duet-intent-tabs-bar] .dit-tab:not([data-active]):hover {
   color: var(--dit-ink);
@@ -265,11 +287,8 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 [data-duet-intent-tabs-bar] .dit-tab:not([data-active]):hover::before {
   background: var(--dit-hover);
 }
-[data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active]):hover {
-  color: var(--dit-tab-ink, var(--dit-ink));
-}
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active]):hover::before {
-  background: color-mix(in oklab, var(--dit-tab-color) 72%, var(--dit-bar));
+  background: color-mix(in srgb, var(--dit-tab-color) 40%, var(--dit-bar));
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-active] {
   background: linear-gradient(var(--dit-active-tint), var(--dit-active-tint)), var(--dit-active);
@@ -279,8 +298,9 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   z-index: 1;
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted][data-active] {
-  background: var(--dit-tab-color);
-  color: var(--dit-tab-ink, var(--dit-ink));
+  --dit-frame: ${activeColor ?? "var(--dit-active)"};
+  background: var(--dit-frame);
+  color: ${FRAME_INK};
 }
 /* Chrome-style flared bottom corners matching top-tabs. */
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::before,
@@ -299,7 +319,7 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted][data-active]::before,
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted][data-active]::after {
-  background: radial-gradient(circle at var(--dit-cx) 0, transparent 9.5px, var(--dit-tab-color) 10px);
+  background: radial-gradient(circle at var(--dit-cx) 0, transparent 9.5px, var(--dit-frame) 10px);
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::before {
   left: -10px;
@@ -312,6 +332,20 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 }
 [data-duet-intent-tabs-bar] .dit-tab:focus-visible {
   box-shadow: inset 0 0 0 2px var(--ring, var(--dit-ink));
+}
+[data-duet-intent-tabs-bar] .dit-shortcut {
+  position: absolute;
+  white-space: nowrap;
+  top: -7px;
+  right: 7px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font: 600 10px/14px var(--font-sans, system-ui, sans-serif);
+  background: var(--background);
+  color: var(--dit-ink);
+  box-shadow: 0 0 0 1px var(--dit-sep);
+  opacity: 1;
+  pointer-events: none;
 }
 [data-duet-intent-tabs-bar] .dit-emoji {
   position: relative;
@@ -328,9 +362,20 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   white-space: nowrap;
   text-align: left;
 }
-[data-duet-intent-tabs-bar] .dit-fill {
-  flex: 1 0 12px;
-  align-self: stretch;
+[data-duet-intent-tabs-bar] .dit-ticket {
+  /* Paint over the frame without changing BB's layout or hit targets. */
+  position: absolute;
+  top: 100%;
+  right: 11px;
+  translate: 0 -6px;
+  padding: 0 1px;
+  font: 400 8px/9px Menlo, Consolas, "Liberation Mono", monospace;
+  color: var(--dit-ink);
+  background: var(--dit-bar);
+  pointer-events: none;
+}
+[data-duet-intent-tabs-bar] .dit-tab[data-tinted] .dit-ticket {
+  background: color-mix(in srgb, var(--dit-inactive) 50%, var(--dit-frame));
 }
 [data-duet-intent-tabs-bar] .dit-offline {
   flex: 1 1 auto;
@@ -383,8 +428,10 @@ function IntentTabsBar() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [selectionFailed, setSelectionFailed] = useState(false);
   const pendingSelection = useRef(Promise.resolve());
-  const [mac] = useState(isMacDesktop);
+  const mac = desktopPlatform() === "mac";
   const fullScreen = useFullScreen(mac);
+  const [held, setHeld] = useState<IntentModifier | null>(null);
+  useEffect(() => watchIntentModifier(window, setHeld), []);
 
   const loadIntents = useCallback(() => {
     rpc.call("listIntents").then(
@@ -431,9 +478,12 @@ function IntentTabsBar() {
       tabs.find(({ id }) => id.replace(/\.(?:ya?ml)$/i, "") === storedActiveId)?.id ??
       tabs[0]?.id ??
       null);
-  const activeColor = duetUnavailable
-    ? null
-    : (tabs.find(({ id }) => id === activeId)?.color ?? null);
+  const activeIntent = tabs.find(({ id }) => id === activeId);
+  // Preserve the source hue, but keep the full window frame muted and dark.
+  const activeColor = activeIntent?.color
+    ? `oklch(from ${activeIntent.color} 48% min(c, 0.065) h)`
+    : null;
+  const activeTicket = focusTicket(activeIntent?.ticket);
 
   useEffect(() => {
     if (intents === null || duetUnavailable !== null) return;
@@ -485,18 +535,15 @@ function IntentTabsBar() {
           </div>
         ) : (
           <>
-            <div className="dit-scroll" role="tablist" aria-label="Intents">
+            <div className="dit-tabs" role="tablist" aria-label="Intents">
               {tabs.map((intent, index) => {
                 const isActive = intent.id === activeId;
+                const commandId = intentTabCommandIds[index];
                 const nextIsActive = tabs[index + 1]?.id === activeId;
                 const hideSeparator =
                   isActive || nextIsActive || index === tabs.length - 1;
-                const ink = pickContrastInk(intent.color);
                 const style: CSSProperties | undefined = intent.color
-                  ? ({
-                      "--dit-tab-color": intent.color,
-                      ...(ink ? { "--dit-tab-ink": ink } : {}),
-                    } as CSSProperties)
+                  ? ({ "--dit-tab-color": intent.color } as CSSProperties)
                   : undefined;
 
                 return (
@@ -520,11 +567,14 @@ function IntentTabsBar() {
                         {intent.emoji}
                       </span>
                     ) : null}
-                    <span className="dit-name">{intent.name}</span>
+                    <span className="dit-name">{intentLabel(intent)}</span>
+                    {commandId && <IntentTabShortcut commandId={commandId} held={held} />}
+                    {isActive && activeTicket ? (
+                      <span className="dit-ticket">{activeTicket}</span>
+                    ) : null}
                   </button>
                 );
               })}
-              <div className="dit-fill" />
             </div>
             {selectionFailed ? (
               <span role="status" style={{ alignSelf: "center" }}>

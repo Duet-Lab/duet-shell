@@ -1,17 +1,11 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { agentProjects, type Agent } from "./agent-target.ts";
-import type { IntentTab } from "./intent-sections.ts";
+import { focusTicket as ticket, type IntentTab } from "./intent-sections.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
 type Input = NonNullable<Spawn["input"]>;
-
-// Duet ticket numbers, never free-form text from writable thread metadata.
-function ticket(value: unknown): string | undefined {
-  if (typeof value !== "string" || !/^@?[A-Z]{3}[A-Z0-9][0-9]{2}$/.test(value)) return;
-  return value.replace(/^@/, "");
-}
 
 export function tabInstructions(value: unknown): string {
   const tab = ticket(value);

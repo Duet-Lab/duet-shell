@@ -13,6 +13,20 @@ export interface IntentTab extends IntentDefinition {
   sectionId: string;
 }
 
+// Duet ticket numbers, never free-form text from writable thread metadata.
+export function focusTicket(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^@?[A-Z]{3}[A-Z0-9][0-9]{2}$/.test(value)) return;
+  return value.replace(/^@/, "");
+}
+
+// The full name still identifies the BB section, even when it includes the ticket.
+export function intentLabel({ name, ticket }: Pick<IntentDefinition, "name" | "ticket">): string {
+  const code = focusTicket(ticket);
+  if (!code) return name;
+  const prefix = name.startsWith("@") ? `@${code}` : code;
+  return name.startsWith(prefix + " ") ? name.slice(prefix.length).trimStart() || name : name;
+}
+
 interface Section {
   id: string;
   name: string;
