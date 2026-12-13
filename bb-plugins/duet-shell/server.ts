@@ -1,4 +1,6 @@
-import { agentWorkspace } from "./agent-target";
+import { agentProjects, agentWorkspace, listAgents } from "./agent-target";
+import { agentEnvironments, type AgentTarget } from "./agent-environment";
+import { codexTrust } from "./codex-trust";
 import { createDuetCli, tabInstructions } from "./duet-spawn";
 import { locate, parseAlphaAddress, type Location } from "./alpha-links";
 import { watch } from "node:fs";
@@ -20,6 +22,7 @@ import {
 import {
   bindIntentSections,
   createIntentSelection,
+  threadDestination,
   type IntentDefinition,
   type IntentTab,
 } from "./intent-sections";
@@ -110,6 +113,19 @@ function isProjectFileRequest(value: unknown): value is ProjectFileRequest {
 }
 
 export const rpcContract = defineRpcContract({
+  listAgents: {
+    input: schema<null>(v => v === null, "Expected null"),
+    output: schema<{ name: string; icon: string }[]>(v => Array.isArray(v) &&
+      v.every(a => isObjectRecord(a) && typeof a.name === "string" && typeof a.icon === "string"),
+      "Expected Duet agents"),
+  },
+  prepareAgent: {
+    input: schema<{ name: string; tab: string; intentId: string }>(v => isObjectRecord(v) &&
+      typeof v.name === "string" && typeof v.tab === "string" && typeof v.intentId === "string",
+      "Expected agent, ticket and Intent Tab"),
+    output: schema<AgentTarget>(v => isObjectRecord(v) &&
+      typeof v.projectId === "string" && typeof v.environmentId === "string", "Expected agent target"),
+  },
   alphaTarget: {
     input: schema<{ intentId: string; address: string }>(v => isObjectRecord(v) &&
       typeof v.intentId === "string" && !!v.intentId && typeof v.address === "string", "Expected intent and address"),
@@ -462,6 +478,8 @@ export default async function plugin(bb: BbPluginApi) {
       refresh = undefined;
     }));
 
+  const projectFor = agentProjects(bb.sdk);
+  const prepare = agentEnvironments(bb.sdk, projectFor, codexTrust(bb.log));
   bb.cli.register(createDuetCli(
     bb.sdk,
     async () => {
@@ -473,6 +491,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (availability.state !== "ready") throw new PluginCliError(availability.message, { code: "duet_unavailable" });
       return agentWorkspace(availability.backendUrl,name);
     },
+    projectFor,
   ));
 
   bb.agents.configure(({ pluginMetadata }) => ({
@@ -490,6 +509,24 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.rpc.register(rpcContract, {
+    async listAgents() {
+      if (availability.state !== "ready") throw new Error(availability.message);
+      return listAgents(availability.backendUrl);
+    },
+    async prepareAgent({ name, tab, intentId }) {
+      const { intents } = await refreshIntents();
+      if (availability.state !== "ready") throw new Error(availability.message);
+      try {
+        threadDestination(intents, tab, intentId);
+        const { intentsDir, backendUrl } = availability;
+        const agent = await agentWorkspace(backendUrl, name);
+        return await prepare(intentsDir, tab, agent);
+      } catch (error) {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict", message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
     async alphaTarget({ intentId, address }) {
       requireDuetReady();
       const tab = selection.get(intentId);

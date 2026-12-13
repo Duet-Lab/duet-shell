@@ -24,11 +24,15 @@
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.216",
+    "@types/cross-spawn": "^6.0.6",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "cross-spawn": "^7.1.2"
   }
 }

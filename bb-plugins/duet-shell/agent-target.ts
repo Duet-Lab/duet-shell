@@ -12,11 +12,31 @@ function refuse(message: string): never {
 
 // Names select registered workspaces. Never use the CLI argument as a path
 // or treat another workspace that imports the agent as a second identity.
-export async function agentWorkspace(backendUrl: string, name: string): Promise<Agent> {
+async function registeredWorkspaces(backendUrl: string) {
   const response = await fetch(backendUrl + "/workspaces", { signal: AbortSignal.timeout(10000) });
   if (!response.ok) refuse(`Cannot list Duet workspaces (HTTP ${response.status}).`);
   const { workspaces } = await response.json();
   if (!Array.isArray(workspaces)) refuse("Invalid Duet workspace list.");
+  return workspaces as { name: string; absolute_path: string; icon?: string }[];
+}
+
+export async function listAgents(backendUrl: string) {
+  const rows = await registeredWorkspaces(backendUrl);
+  const agents = await Promise.all(rows.map(async (row) => {
+    if (!row?.absolute_path || !isAbsolute(row.absolute_path) || !row.name) return;
+    try {
+      await checkAgent(row.name, row.absolute_path);
+      return { name: row.name, icon: typeof row.icon === "string" ? row.icon : "" };
+    } catch {
+      // Ordinary workspaces and undeployed agents are not launch targets.
+      return;
+    }
+  }));
+  return agents.filter(a => a !== undefined).sort((a,b) => a.name.localeCompare(b.name));
+}
+
+export async function agentWorkspace(backendUrl: string, name: string): Promise<Agent> {
+  const workspaces = await registeredWorkspaces(backendUrl);
   const matches = workspaces.filter((w) => w?.name === name);
   if (matches.length !== 1 || !matches[0].absolute_path || !isAbsolute(matches[0].absolute_path))
     refuse(

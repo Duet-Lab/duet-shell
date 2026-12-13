@@ -109,8 +109,8 @@ export function createDuetCli(
   sdk: Sdk,
   listTabs: () => Promise<readonly IntentTab[]>,
   lookupAgent: (name: string) => Promise<Agent>,
+  resolveProject = agentProjects(sdk),
 ) {
-  const resolveProject = agentProjects(sdk);
   return defineCli({
     name: "duet",
     summary: "Start BB threads in Duet Intent Tabs.",
