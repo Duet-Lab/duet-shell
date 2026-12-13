@@ -19,6 +19,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { AlphaDocument } from "./alpha-document";
 import { useActiveIntent } from "./active-intent";
+import { intentPages, openNewThread, webAddress, type ViewerPage } from "./intent-pages";
 import type { WorkspaceFileResult, rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -40,10 +41,7 @@ export const WEB_SITES: readonly WebSiteBookmark[] = [
 // ---------------------------------------------------------------------------
 // Active main-area viewer state so sidebar items highlight while open.
 
-export type ActiveMainView =
-  | { kind: "file"; path: string; intentId?: string }
-  | { kind: "web"; id: string }
-  | null;
+export type ActiveMainView = ViewerPage | null;
 
 let currentMainView: ActiveMainView = null;
 const mainViewListeners = new Set<() => void>();
@@ -57,7 +55,9 @@ function setActiveMainView(next: ActiveMainView): void {
       currentMainView.intentId === next.intentId) ||
       (currentMainView?.kind === "web" &&
         next?.kind === "web" &&
-        currentMainView.id === next.id))
+        currentMainView.id === next.id &&
+        currentMainView.intentId === next.intentId &&
+        currentMainView.url === next.url))
   ) {
     return;
   }
@@ -101,14 +101,10 @@ export function decodeSubPath(subPath: string): string {
     .join("/");
 }
 
-export function intentFileSubPath(intentId: string, filePath: string): string {
-  return `intent/${intentId}/${filePath}`;
-}
-
-function decodeFileSubPath(subPath: string): { path: string; intentId?: string } {
+function decodeIntentSubPath(subPath: string): { path: string; intentId?: string } {
   const decoded = decodeSubPath(subPath);
   const [prefix, intentId, ...parts] = decoded.split("/");
-  // Old links had only the file path and still open under the active intent.
+  // Old links have no intent prefix.
   return prefix === "intent" && intentId && parts.length > 0
     ? { path: parts.join("/"), intentId }
     : { path: decoded };
@@ -283,7 +279,7 @@ const MARKDOWN_DOCUMENT_CSS = `
 export function useFilePageTitle({
   subPath,
 }: PluginNavPanelProps): ExperimentalPageTitle | null {
-  const { path: filePath } = decodeFileSubPath(subPath);
+  const { path: filePath } = decodeIntentSubPath(subPath);
   if (!filePath) return { title: "File" };
   const fileName = filePath.split("/").at(-1) ?? filePath;
   return {
@@ -308,16 +304,28 @@ function sourceCachePath(
   return `${(hash >>> 0).toString(36)}/../${path}`;
 }
 
+// Remount on a different route so a late file read cannot paint over the next file.
 export function FileViewerPanel({ subPath }: PluginNavPanelProps) {
+  return <FileViewer key={subPath} subPath={subPath} />;
+}
+
+function FileViewer({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const activeIntent = useActiveIntent();
-  const fileRequest = useMemo(() => decodeFileSubPath(subPath), [subPath]);
+  const fileRequest = useMemo(() => decodeIntentSubPath(subPath), [subPath]);
   const { path: filePath, intentId } = fileRequest;
   const [file, setFile] = useState<WorkspaceFileResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [documentRoot, setDocumentRoot] = useState<{ id: string; root: string } | null>(null);
   const documentIntentId = intentId ?? activeIntent?.id;
+  useEffect(() => {
+    if (!error || !activeIntent || documentIntentId !== activeIntent.id) return;
+    const page = intentPages.get(activeIntent);
+    if (page?.kind !== "file" || page.path !== filePath) return;
+    openNewThread(navigate, activeIntent, true);
+  }, [activeIntent, documentIntentId, error, filePath, navigate]);
   useEffect(() => {
     if (!documentIntentId || (activeIntent?.id === documentIntentId && activeIntent.path)) return;
     let current = true;
@@ -334,15 +342,15 @@ export function FileViewerPanel({ subPath }: PluginNavPanelProps) {
   );
 
   useEffect(() => {
-    if (!filePath) {
+    if (!filePath || !documentIntentId) {
       setActiveMainView(null);
       return;
     }
-    setActiveMainView({ kind: "file", ...fileRequest });
+    setActiveMainView({ kind: "file", path: filePath, intentId: documentIntentId });
     return () => {
       setActiveMainView(null);
     };
-  }, [fileRequest, filePath]);
+  }, [documentIntentId, filePath]);
 
   const loadFile = useCallback(() => {
     if (!filePath) {
@@ -656,7 +664,7 @@ function resolveSiteFromSubPath(subPath: string): {
   initialUrl: string;
   label: string;
 } {
-  const decoded = decodeSubPath(subPath) || "google";
+  const decoded = decodeIntentSubPath(subPath).path || "google";
   const preset = WEB_SITES.find((site) => site.id === decoded);
   if (preset) {
     return {
@@ -684,12 +692,26 @@ export function useWebPageTitle({
 }
 
 export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
+  const active = useActiveIntent();
+  const intentId = decodeIntentSubPath(subPath).intentId ?? active?.id ?? "";
+  const { siteId, initialUrl } = resolveSiteFromSubPath(subPath);
+  const tabId = `duet-shell-web:${encodeURIComponent(intentId)}:${siteId}`;
+  const page = active?.id === intentId ? intentPages.get(active) : undefined;
+  const saved = page?.kind === "web" && page.id === siteId ? webAddress(page.url) : null;
+  return <WebViewer key={tabId} tabId={tabId} intentId={intentId} siteId={siteId}
+    initialUrl={saved ?? initialUrl} restoring={saved !== null} />;
+}
+
+function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
+  tabId: string;
+  intentId: string;
+  siteId: string;
+  initialUrl: string;
+  restoring: boolean;
+}) {
   const navigate = useBbNavigate();
-  const { siteId, initialUrl } = useMemo(
-    () => resolveSiteFromSubPath(subPath),
-    [subPath],
-  );
-  const tabId = `duet-shell-web:${siteId}`;
+  const activeIntent = useActiveIntent();
+  const [startUrl] = useState(initialUrl);
   const threadScopeId = "duet-shell-web";
 
   const [desktopBrowser] = useState(getDesktopBrowser);
@@ -706,16 +728,17 @@ export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
   );
 
   useEffect(() => {
-    setActiveMainView({ kind: "web", id: siteId });
+    setActiveMainView({ kind: "web", id: siteId, intentId, url: currentUrl });
     return () => {
       setActiveMainView(null);
     };
-  }, [siteId]);
+  }, [siteId, intentId, currentUrl]);
 
   useEffect(() => {
-    setCurrentUrl(initialUrl);
-    setAddressInput(initialUrl);
-  }, [initialUrl]);
+    if (!restoring || activeIntent?.id !== intentId || !browserState?.errorText ||
+        browserState.isLoading || browserState.url !== startUrl) return;
+    openNewThread(navigate, activeIntent, true);
+  }, [restoring, browserState, startUrl, intentId, activeIntent, navigate]);
 
   // Hide the native Electron WebContentsView while modals (e.g. Cmd+K palette) are open.
   useEffect(() => {
@@ -755,7 +778,7 @@ export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
     desktopBrowser.attach({
       tabId,
       threadId: threadScopeId,
-      url: initialUrl,
+      url: startUrl,
       bounds: initialBounds,
       visible: !hasBlockingModalOverlay(),
     });
@@ -773,7 +796,7 @@ export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
     const unsubscribeState = desktopBrowser.onState((state) => {
       if (state.tabId !== tabId) return;
       setBrowserState(state);
-      if (state.url.length > 0) {
+      if (webAddress(state.url)) {
         setCurrentUrl(state.url);
         setAddressInput(state.url);
       }
@@ -796,7 +819,7 @@ export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
       lastBoundsRef.current = null;
       desktopBrowser.setVisible({ tabId, visible: false });
     };
-  }, [desktopBrowser, tabId, initialUrl]);
+  }, [desktopBrowser, tabId, startUrl]);
 
   useEffect(() => {
     if (desktopBrowser === null) return;

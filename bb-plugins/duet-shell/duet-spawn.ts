@@ -1,7 +1,7 @@
 import { basename, isAbsolute, resolve } from "node:path";
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { agentProjects, type Agent } from "./agent-target.ts";
-import { focusTicket as ticket, type IntentTab } from "./intent-sections.ts";
+import { focusTicket as ticket, threadDestination, type IntentTab } from "./intent-sections.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
@@ -22,10 +22,11 @@ function invalid(message: string): never {
 function destination(tabs: readonly IntentTab[], value: string) {
   const tab = ticket(value);
   if (!tab) invalid("--tab requires a focus ticket number such as ABCX01.");
-  const matches = tabs.filter((t) => ticket(t.ticket) === tab);
-  if (!matches.length) invalid(`No Intent Tab declares ticket: ${tab}.`);
-  if (matches.length !== 1) invalid(`Multiple Intent Tabs declare ticket: ${tab}.`);
-  return { sectionId: matches[0].sectionId, pluginMetadata: { tab } };
+  try {
+    return threadDestination(tabs, tab);
+  } catch (error) {
+    invalid(error instanceof Error ? error.message : String(error));
+  }
 }
 
 function dispatchTime(value: string | undefined) {

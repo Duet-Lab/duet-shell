@@ -1,20 +1,28 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  experimental_matchesShortcutKey as matchesShortcutKey,
   experimental_ShortcutHint as ShortcutHint,
   experimental_useCommandShortcut as useCommandShortcut,
+  experimental_useSidebarThreads as useSidebarThreads,
+  useBbContext,
+  useBbNavigate,
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { publishActiveIntent, publishDuetReady } from "./active-intent";
 import type { DuetStatusWire } from "./duet-connection";
 import { focusTicket, intentLabel, type IntentTab } from "./intent-sections";
+import { intentPages, intentSubPath, openNewThread } from "./intent-pages";
+import { bindNewThread } from "./new-thread-entry";
+import { useActiveMainView } from "./workspace-viewers";
 import {
   desktopPlatform,
   intentTabCommandIds,
@@ -419,6 +427,10 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 }
 
 function IntentTabsBar() {
+  const navigate = useBbNavigate();
+  const { threadId, experimental_pluginPanel: panel } = useBbContext();
+  const { threads } = useSidebarThreads();
+  const viewer = useActiveMainView();
   const rpc = useRpc<typeof rpcContract>();
   const [intents, setIntents] = useState<IntentTab[] | null>(null);
   const [duetStatus, setDuetStatus] = useState<DuetStatusWire | null>(null);
@@ -485,6 +497,11 @@ function IntentTabsBar() {
     : null;
   const activeTicket = focusTicket(activeIntent?.ticket);
 
+  useLayoutEffect(() => {
+    if (!activeIntent || !activeTicket) return;
+    return bindNewThread(() => openNewThread(navigate, activeIntent), matchesShortcutKey);
+  }, [activeIntent, activeTicket, navigate]);
+
   useEffect(() => {
     if (intents === null || duetUnavailable !== null) return;
     let superseded = false;
@@ -494,12 +511,13 @@ function IntentTabsBar() {
       if (superseded) return;
       try {
         await rpc.call("selectIntent", { intentId: requestedId });
+        if (superseded) return;
         setActiveId(requestedId);
         publishActiveIntent(intents.find(({ id }) => id === requestedId) ?? null);
         setSelectionFailed(false);
         if (requestedId !== null) persistActiveIntentId(requestedId);
       } catch {
-        setSelectionFailed(true);
+        if (!superseded) setSelectionFailed(true);
       }
     });
     return () => {
@@ -507,10 +525,31 @@ function IntentTabsBar() {
     };
   }, [rpc, intents, requestedId, duetUnavailable]);
 
+  // Only a confirmed change of tabs should navigate. Keep deep links on startup
+  // and leave the current page alone when BB refreshes the sidebar or window.
+  const previousId = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const previous = previousId.current;
+    previousId.current = activeId;
+    if (!activeIntent || !previous || previous === activeId) return;
+    const page = intentPages.restore(activeIntent, threads);
+    if (!page) {
+      openNewThread(navigate, activeIntent);
+    } else if (page.kind === "thread") {
+      navigate.toThread(page.id);
+    } else {
+      const path = page.kind === "file" ? page.path : page.id;
+      navigate.toPluginPanel(page.kind, { subPath: intentSubPath(activeIntent.id, path) });
+    }
+  }, [activeId, activeIntent, threads, navigate]);
+
   const handleSelect = (id: string) => {
     if (id === requestedId) {
       if (selectionFailed) loadIntents();
     } else {
+      if (activeIntent && activeIntent.id !== id) {
+        intentPages.leave(activeIntent, panel ? null : threadId, panel ? viewer : null, threads);
+      }
       setStoredActiveId(id);
     }
   };
@@ -552,8 +591,13 @@ function IntentTabsBar() {
                     type="button"
                     role="tab"
                     aria-selected={isActive}
-                    aria-disabled={(isActive && intent.id === requestedId) || undefined}
-                    title={intent.fileName}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && isActive && intent.id === requestedId) {
+                        event.preventDefault();
+                        openNewThread(navigate, intent);
+                      }
+                    }}
+                    title={isActive ? `${intent.fileName} · Double-click for a new thread` : intent.fileName}
                     className="dit-tab"
                     style={style}
                     data-intent-id={intent.id}
@@ -561,6 +605,9 @@ function IntentTabsBar() {
                     data-tinted={intent.color ? "" : undefined}
                     data-no-sep={hideSeparator ? "" : undefined}
                     onClick={() => handleSelect(intent.id)}
+                    onDoubleClick={() => {
+                      if (isActive && intent.id === requestedId) openNewThread(navigate, intent);
+                    }}
                   >
                     {intent.emoji ? (
                       <span className="dit-emoji" aria-hidden="true">

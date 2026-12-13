@@ -2,6 +2,7 @@ import { AlphaSource } from "./alpha-source";
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import { IntentTabsOverlay, visibleIntentTabAt } from "./intent-tabs";
 import { desktopPlatform, intentTabCommands } from "./intent-tab-commands";
+import { IntentComposer } from "./intent-composer";
 import { ProjectFilesOverlay } from "./project-files";
 import { UsageGaugesOverlay } from "./usage-gauges";
 import {
@@ -16,6 +17,14 @@ export default definePluginApp((app) => {
     app.commands.register(command);
   }
 
+  app.slots.navPanel({
+    id: "new-thread",
+    title: "New thread",
+    icon: "Zap",
+    path: "new-thread",
+    experimental_hideFromNavigation: true,
+    component: IntentComposer,
+  });
   app.slots.fileOpener({ id:"alpha-source", title:"Duet: location in source", extensions:[], component:AlphaSource });
   app.slots.navPanel({
     id: "file-viewer",

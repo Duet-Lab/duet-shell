@@ -9,7 +9,8 @@ import {
 import type { WorkspaceEntry, rpcContract } from "./server";
 import { useActiveIntent, useDuetReady } from "./active-intent";
 import { useHostInBbMarkup } from "./sidebar-host";
-import { WEB_SITES, intentFileSubPath, useActiveMainView } from "./workspace-viewers";
+import { WEB_SITES, useActiveMainView } from "./workspace-viewers";
+import { intentSubPath } from "./intent-pages";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -199,7 +200,7 @@ function ProjectFiles({ intentId, rootPath }: { intentId: string; rootPath: stri
 
   const handleSelectFile = useCallback(
     (filePath: string) => {
-      navigate.toPluginPanel("file", { subPath: intentFileSubPath(intentId, filePath) });
+      navigate.toPluginPanel("file", { subPath: intentSubPath(intentId, filePath) });
     },
     [navigate, intentId],
   );
@@ -232,14 +233,15 @@ function SidebarExtraSections() {
   const activeView = useActiveMainView();
   const handleSelectSite = useCallback(
     (siteId: string) => {
-      navigate.toPluginPanel("web", { subPath: siteId });
+      navigate.toPluginPanel("web", { subPath: intent ? intentSubPath(intent.id, siteId) : siteId });
     },
-    [navigate],
+    [navigate, intent],
   );
 
   if (!duetReady) return null;
 
-  const activeSiteId = activeView?.kind === "web" ? activeView.id : null;
+  const activeSiteId = activeView?.kind === "web" && activeView.intentId === intent?.id
+    ? activeView.id : null;
 
   return (
     <div className="min-w-0 space-y-3 pb-2">

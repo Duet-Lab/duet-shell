@@ -1,9 +1,11 @@
-import { deepStrictEqual, equal } from "node:assert/strict";
+import { deepStrictEqual, equal, throws } from "node:assert/strict";
 import test from "node:test";
 import {
   bindIntentSections,
   createIntentSelection,
+  focusTicket,
   intentLabel,
+  threadDestination,
 } from "./intent-sections.ts";
 
 test("tab labels omit only a matching focus ticket prefix without renaming the section", () => {
@@ -15,6 +17,27 @@ test("tab labels omit only a matching focus ticket prefix without renaming the s
   equal(intentLabel({ name: "LABX01 Studio", ticket: "LABX02" }), "LABX01 Studio");
   equal(intentLabel({ name: "LABX01 Studio" }), "LABX01 Studio");
   equal(intentLabel({ name: "LABX01", ticket: "LABX01" }), "LABX01");
+});
+
+test("a composer targets its own tab even when another window selected a different one", () => {
+  const sun = { ...intent("sun.yml", "Sun"), ticket: "@LABX01", sectionId: "s" };
+  const moon = { ...intent("moon.yml", "Moon"), ticket: "LABX02", sectionId: "m" };
+  const selection = createIntentSelection();
+  const tabs = selection.refresh([sun, moon]);
+  selection.select(moon.id);
+  const target = threadDestination(tabs, focusTicket(sun.ticket)!, sun.id);
+  deepStrictEqual(target, { sectionId: "s", pluginMetadata: { tab: "LABX01" } });
+  equal(selection.sectionForNewThread({ ...target, originPluginId: "duet-shell", parentThreadId: null }), null);
+});
+
+test("a missing, reassigned or duplicated focus ticket cannot redirect a draft", () => {
+  const sun = { ...intent("sun.yml", "Sun"), ticket: "LABX01", sectionId: "s" };
+  const moon = { ...intent("moon.yml", "Moon"), ticket: "@LABX01", sectionId: "m" };
+  equal(focusTicket(""), undefined);
+  equal(focusTicket("LABX01 extra"), undefined);
+  throws(() => threadDestination([], sun.ticket, sun.id), /No Intent Tab/);
+  throws(() => threadDestination([moon], sun.ticket, sun.id), /changed/);
+  throws(() => threadDestination([sun, moon], sun.ticket, sun.id), /Multiple/);
 });
 
 function intent(fileName: string, name: string) {

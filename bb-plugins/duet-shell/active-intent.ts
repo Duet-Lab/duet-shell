@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
+import type { IntentTab } from "./intent-sections";
 
-type ActiveIntent = { id: string; path: string | null } | null;
+type ActiveIntent = Pick<IntentTab, "id" | "sectionId" | "path" | "ticket" | "name" | "emoji"> | null;
 let active: ActiveIntent = null;
 let duetReady = false;
 const listeners = new Set<() => void>();
@@ -10,8 +11,10 @@ function notify() {
 }
 
 export function publishActiveIntent(next: ActiveIntent) {
-  if (active?.id === next?.id && active?.path === next?.path) return;
-  active = next === null ? null : { id: next.id, path: next.path };
+  if (active?.id === next?.id && active?.sectionId === next?.sectionId && active?.path === next?.path &&
+      active?.ticket === next?.ticket && active?.name === next?.name &&
+      active?.emoji === next?.emoji) return;
+  active = next;
   notify();
 }
 
