@@ -40,19 +40,19 @@ async function fixture(t: TestContext) {
       get: async ({ environmentId }: { environmentId: string }) => rows.find(r => r.id === environmentId),
     },
   } as unknown as BbPluginApi["sdk"];
-  const ready: string[] = [];
-  const open = agentEnvironments(sdk, agentProjects(sdk), async path => { ready.push(path); });
-  return { agent, root, rows, ready, pick: (tab = "LABX01") => open(root, tab, agent) };
+  const open = agentEnvironments(sdk, agentProjects(sdk));
+  return { agent, root, rows, pick: (tab = "LABX01", expectedId?: string) => open(root, tab, agent, expectedId) };
 }
 
 test("one environment per agent and tab, including concurrent first selections", async t => {
-  const { rows, pick, agent, ready } = await fixture(t);
-  const [one, two] = await Promise.all([pick(), pick()]);
+  const { rows, pick, agent } = await fixture(t);
+  const [one, two] = await Promise.all([pick(), pick("LABX01", "project")]);
   deepStrictEqual(one, two);
+  await rejects(pick("LABX01", "wrong-project"), /--agent/);
   deepStrictEqual(await pick(), one);
-  deepStrictEqual(await pick("LABX02"), { projectId: "project", environmentId: "env-1" });
+  deepStrictEqual(await pick("LABX02"), { projectId: "project", environmentId: "env-1", directory: rows[1].path });
   equal(rows.length, 2);
-  deepStrictEqual(ready, [rows[0].path, rows[0].path, rows[1].path]);
+  equal(one.directory, rows[0].path);
   for (const row of rows) {
     for (const layer of [".agents", ".claude", ".codex"]) {
       equal(await realpath(join(row.path, layer)), join(agent.path, layer));
@@ -61,14 +61,13 @@ test("one environment per agent and tab, including concurrent first selections",
 });
 
 test("do not substitute another project or a failed environment", async t => {
-  const { rows, pick, ready } = await fixture(t);
+  const { rows, pick } = await fixture(t);
   await pick();
   rows[0].projectId = "other";
   await rejects(pick(), /different environment/);
   rows[0].status = "error";
   await rejects(pick(), /not ready/);
   equal(rows.length, 1);
-  equal(ready.length, 1);
 });
 
 test("invalid names and redirected directories cannot become deployment targets", async t => {

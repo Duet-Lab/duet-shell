@@ -1,27 +1,16 @@
-import { deepStrictEqual, equal, match, rejects } from "node:assert/strict";
+import { deepStrictEqual, equal, rejects } from "node:assert/strict";
 import { mkdtemp, mkdir, realpath, rm, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { checkAgent } from "./agent-target.ts";
-import { createDuetCli } from "./duet-spawn.ts";
+import { agentProjects, checkAgent } from "./agent-target.ts";
 type Sdk = BbPluginApi["sdk"];
 type Project = { name: string; id: string; sources: { path: string; hostId: string }[] };
 
 function fixture(projects: Project[] = []) {
-  const calls: Parameters<Sdk["threads"]["spawn"]>[0][] = [];
   let created = 0;
   const sdk = {
-    threads: {
-      async get() {
-        return { projectId: "mine", environmentId: "env" };
-      },
-      async spawn(input: (typeof calls)[number]) {
-        calls.push(input);
-        return { id: "new" };
-      },
-    },
     projects: {
       async list() {
         return [...projects];
@@ -38,62 +27,28 @@ function fixture(projects: Project[] = []) {
       },
     },
   };
-  const cmd = createDuetCli(
-    sdk as unknown as Sdk,
-    async () => [
-      {
-        id: "tab",
-        name: "tab",
-        sectionId: "sec",
-        fileName: "tab.yaml",
-        path: null,
-        color: null,
-        emoji: "",
-        ticket: "LABX01",
-      },
-    ],
-    async (name) => ({ name, path: await realpath(".") }),
-  );
-  const run = (...args: string[]) =>
-    cmd.run(["spawn", "--tab", "LABX01", "--json", ...args], { threadId: "origin" });
-  return { calls, run, created: () => created };
+  const projectFor = agentProjects(sdk as unknown as Sdk);
+  const run = async (expected?: string) =>
+    projectFor({ name: "Editor", path: await realpath(".") }, expected);
+  return { run, created: () => created };
 }
 
-test("the short form reuses both caller IDs, regardless of parentage", async () => {
-  const { calls, run, created } = fixture();
-  for (const args of [[], ["--child"]]) equal((await run(...args, "Test")).exitCode, 0);
-  equal(created(), 0);
-  for (const c of calls) {
-    equal(c.projectId, "mine");
-    deepStrictEqual(c.environment, { type: "reuse", environmentId: "env" });
+test("concurrent first launches create a single project for the installation", async () => {
+  const { run, created } = fixture();
+  const results = await Promise.all([run(), run()]);
+  for (const row of [...results, await run("other")]) {
+    deepStrictEqual(row, { projectId: "other", hostId: "local" });
   }
-  equal(calls[0].parentThreadId, undefined);
-  equal(calls[1].parentThreadId, "origin");
+  equal(created(), 1);
 });
 
-test("first simultaneous launches create one project and two threads in the actual checkout", async () => {
-  const { calls, run, created } = fixture();
-  const results = await Promise.all([
-    run("--agent", "Editor", "First"),
-    run("--agent", "Editor", "--child", "Second"),
-  ]);
-  deepStrictEqual(
-    results.map((r) => r.exitCode),
-    [0, 0],
-  );
-  equal((await run("--agent", "Editor", "Again")).exitCode, 0);
-  equal(created(), 1);
-  equal(calls.length, 3);
-  for (const c of calls) {
-    equal(c.projectId, "other");
-    deepStrictEqual(c.pluginMetadata, { tab: "LABX01" });
-    deepStrictEqual(c.environment, {
-      type: "provider",
-      environmentProviderId: "project-checkout",
-      machine: { type: "existing", hostId: "local" },
-      inputs: { path: await realpath(".") },
-    });
-  }
+test("an inherited project must already match the installation", async () => {
+  const empty = fixture();
+  await rejects(empty.run("missing"), /--agent/);
+  equal(empty.created(), 0);
+  const f = fixture([{ name: "Editor", id: "other", sources: [{ hostId: "local", path: "." }] }]);
+  await rejects(f.run("caller"), /--agent/);
+  equal(f.created(), 0);
 });
 
 test("name, folder, duplicate or machine conflicts fail before creating anything", async () => {
@@ -106,31 +61,10 @@ test("name, folder, duplicate or machine conflicts fail before creating anything
     [{ ...local, sources: [{ hostId: "remote", path: "." }] }],
   ]) {
     const f = fixture(projects);
-    const result = await f.run("--agent", "Editor", "Test");
-    equal(result.exitCode, 1);
-    match(result.stderr!, /project/i);
+    await rejects(f.run(), /project/i);
+    await rejects(f.run("one"), /project/i);
     equal(f.created(), 0);
-    equal(f.calls.length, 0);
   }
-});
-
-test("rejects blank selectors and conflicting messages instead of changing destinations", async () => {
-  const f = fixture();
-  for (const args of [
-    ["--environment", ""],
-    ["--machine", " "],
-    ["--agent", ""],
-    ["--parent-thread", ""],
-    ["--agent", "Editor", "--project", "p"],
-    ["--agent", "Editor", "--environment", "e"],
-    ["--prompt", "another"],
-    ["--project", "p", "--environment", "."],
-    ["--project", "p", "--environment", "~"],
-  ]) {
-    equal((await f.run(...args, "Test")).exitCode, 1, args.join(" "));
-  }
-  equal(f.calls.length, 0);
-  equal(f.created(), 0);
 });
 
 test("a legacy prompt, an imported agent, or an undeployed workspace is not a target", async (t) => {

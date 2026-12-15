@@ -71,11 +71,13 @@ export async function checkAgent(name: string, root: string): Promise<Agent> {
   return { name, path };
 }
 
-async function findOrCreate(sdk: Sdk, agent: Agent, hostId: string) {
+async function findOrCreate(sdk: Sdk, agent: Agent, hostId: string, expectedId?: string) {
   const projects = await sdk.projects.list();
   const named = projects.filter((p) => p.name === agent.name);
   if (named.length > 1)
     refuse(`Duplicate BB project "${agent.name}". Resolve the duplicate first.`);
+  if (expectedId !== undefined && named[0]?.id !== expectedId)
+    refuse("The calling project does not match the agent. Specify --agent explicitly.");
   const owners = [];
   for (const p of projects) {
     for (const s of p.sources) {
@@ -101,25 +103,21 @@ async function findOrCreate(sdk: Sdk, agent: Agent, hostId: string) {
 export function agentProjects(sdk: Sdk) {
   // Concurrent first launches share project creation, not their threads.
   const pending = new Map<string, Promise<Project>>();
-  return async (agent: Agent) => {
+  return async (agent: Agent, expectedId?: string) => {
     const { primaryHostId: hostId } = await sdk.system.config();
     if (!hostId) refuse("BB's local machine is unavailable.");
-    let project = pending.get(agent.name);
-    if (!project) {
-      project = findOrCreate(sdk, agent, hostId).finally(() => pending.delete(agent.name));
-      pending.set(agent.name, project);
+    // An inherited project must already exist. Never join a concurrent creation
+    // under the same name without verifying the caller's project ID and source.
+    if (expectedId !== undefined) {
+      const project = await findOrCreate(sdk, agent, hostId, expectedId);
+      return { projectId: project.id, hostId };
     }
-    const { id: projectId } = await project;
-    // A default BB child in a Git project can get a fresh worktree.
-    // Project checkout reuses the installed agent folder instead.
-    return {
-      projectId,
-      environment: {
-        type: "provider" as const,
-        environmentProviderId: "project-checkout",
-        machine: { type: "existing" as const, hostId },
-        inputs: { path: agent.path },
-      },
-    };
+    const key = JSON.stringify([hostId, agent.name, agent.path]);
+    let project = pending.get(key);
+    if (!project) {
+      project = findOrCreate(sdk, agent, hostId).finally(() => pending.delete(key));
+      pending.set(key, project);
+    }
+    return { projectId: (await project).id, hostId };
   };
 }

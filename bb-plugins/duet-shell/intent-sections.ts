@@ -27,14 +27,19 @@ export function intentLabel({ name, ticket }: Pick<IntentDefinition, "name" | "t
   return name.startsWith(prefix + " ") ? name.slice(prefix.length).trimStart() || name : name;
 }
 
-export function threadDestination(tabs: readonly IntentTab[], tab: string, expectedId?: string) {
+export function intentForTicket(tabs: readonly IntentTab[], tab: string, expectedId?: string) {
   const matches = tabs.filter((t) => focusTicket(t.ticket) === tab);
   if (!matches.length) throw new Error(`No Intent Tab declares ticket: ${tab}.`);
   if (matches.length !== 1) throw new Error(`Multiple Intent Tabs declare ticket: ${tab}.`);
   if (expectedId !== undefined && matches[0].id !== expectedId) {
     throw new Error("The Intent Tab changed. Check the destination before sending.");
   }
-  return { sectionId: matches[0].sectionId, pluginMetadata: { tab } };
+  return matches[0];
+}
+
+export function threadDestination(tabs: readonly IntentTab[], tab: string, expectedId?: string) {
+  const { sectionId } = intentForTicket(tabs, tab, expectedId);
+  return { sectionId, pluginMetadata: { tab } };
 }
 
 interface Section {

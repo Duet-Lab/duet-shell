@@ -36,12 +36,12 @@ export async function prepareDirectory(root: string, tab: string, agent: Agent) 
 
 export function agentEnvironments(
   sdk: Sdk, projectFor: ReturnType<typeof agentProjects>,
-  onReady: (directory: string) => Promise<void>,
 ) {
-  const pending = new Map<string, Promise<AgentTarget>>();
-  async function open(root: string, tab: string, agent: Agent): Promise<AgentTarget> {
-    const { projectId, environment } = await projectFor(agent);
-    const { hostId } = environment.machine;
+  type Prepared = AgentTarget & { directory: string };
+  const pending = new Map<string, Promise<Prepared>>();
+  async function open(
+    root: string, tab: string, agent: Agent, projectId: string, hostId: string,
+  ): Promise<Prepared> {
     const path = await prepareDirectory(root, tab, agent);
     const api = sdk.environments;
     const matches = (await api.list({ projectId, hostId, path, limit: 2 }))
@@ -62,14 +62,14 @@ export function agentEnvironments(
         row.environmentProviderId !== "project-checkout" || row.heldBy?.startsWith("plugin:")) {
       throw new Error("BB returned a different environment. Check the project's checkout.");
     }
-    await onReady(path);
-    return { projectId, environmentId: row.id };
+    return { projectId, environmentId: row.id, directory: path };
   }
-  return (root: string, tab: string, agent: Agent) => {
-    const key = JSON.stringify([root, tab, agent.name, agent.path]);
+  return async (root: string, tab: string, agent: Agent, expectedProjectId?: string) => {
+    const { projectId, hostId } = await projectFor(agent, expectedProjectId);
+    const key = JSON.stringify([root, tab, agent.name, agent.path, projectId, hostId]);
     const existing = pending.get(key);
     if (existing) return existing;
-    const result = open(root, tab, agent).finally(() => pending.delete(key));
+    const result = open(root, tab, agent, projectId, hostId).finally(() => pending.delete(key));
     pending.set(key, result);
     return result;
   };

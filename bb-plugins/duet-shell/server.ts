@@ -479,20 +479,31 @@ export default async function plugin(bb: BbPluginApi) {
     }));
 
   const projectFor = agentProjects(bb.sdk);
-  const prepare = agentEnvironments(bb.sdk, projectFor, codexTrust(bb.log));
-  bb.cli.register(createDuetCli(
-    bb.sdk,
-    async () => {
-      const { intents, duetStatus } = await refreshIntents();
-      if (duetStatus.state !== "ready") throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
-      return intents;
-    },
-    async (name) => {
-      if (availability.state !== "ready") throw new PluginCliError(availability.message, { code: "duet_unavailable" });
-      return agentWorkspace(availability.backendUrl,name);
-    },
-    projectFor,
-  ));
+  const prepare = agentEnvironments(bb.sdk, projectFor);
+  const trust = codexTrust(bb.log);
+  bb.cli.register(createDuetCli(bb.sdk, async () => {
+    const { intents } = await refreshIntents();
+    if (availability.state !== "ready")
+      throw new PluginCliError(availability.message, { code: "duet_unavailable" });
+    const { intentsDir, backendUrl } = availability;
+    return {
+      intents,
+      intentsDir,
+      async prepareAgent(name, tab, providerId, expectedProjectId) {
+        const agent = await agentWorkspace(backendUrl, name);
+        const { directory, projectId, environmentId } = await prepare(intentsDir, tab, agent, expectedProjectId);
+        if (providerId === "codex") {
+          await trust(directory, "required").catch((error: Error) => {
+            throw new PluginCliError(error.message, {
+              code: "codex_trust_required",
+              hint: "No thread was started. Report the problem to the user. Do not edit Codex configuration manually.",
+            });
+          });
+        }
+        return { projectId, environmentId };
+      },
+    };
+  }));
 
   bb.agents.configure(({ pluginMetadata }) => ({
     tools: [],
@@ -520,7 +531,9 @@ export default async function plugin(bb: BbPluginApi) {
         threadDestination(intents, tab, intentId);
         const { intentsDir, backendUrl } = availability;
         const agent = await agentWorkspace(backendUrl, name);
-        return await prepare(intentsDir, tab, agent);
+        const { directory, projectId, environmentId } = await prepare(intentsDir, tab, agent);
+        await trust(directory, "best-effort");
+        return { projectId, environmentId };
       } catch (error) {
         throw new experimental_PluginRpcRefusal({
           code: "conflict", message: error instanceof Error ? error.message : String(error),
