@@ -57,6 +57,6 @@ export function AgentPicker({ container, name, choose, pending, error }: Props) 
   );
   return <>
     {footer && name !== MANUAL ? createPortal(picker, footer) : picker}
-    {(error || loadError) && <p role="alert" style={{ fontSize: 13, padding: 8 }}>{error || loadError}</p>}
+    {(error || loadError) && <p role="alert" style={{ fontSize: 13, padding: 8, color: "var(--destructive-text, #dc2626)", whiteSpace: "pre-wrap" }}>{error || loadError}</p>}
   </>;
 }

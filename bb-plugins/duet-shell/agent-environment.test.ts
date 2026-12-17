@@ -1,5 +1,5 @@
 import { deepStrictEqual, equal, rejects } from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -11,9 +11,9 @@ async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "duet-environments-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const agent = { path: join(root, "source"), name: "Editor" };
-  for (const layer of [".agents", ".claude", ".codex"]) {
-    await mkdir(join(agent.path, layer), { recursive: true });
-  }
+  await mkdir(agent.path);
+  const deployed: string[] = [];
+  const state = { broken: false };
   type Row = {
     id: string; projectId: string; hostId: string; path: string;
     environmentProviderId: string; status: string;
@@ -40,12 +40,17 @@ async function fixture(t: TestContext) {
       get: async ({ environmentId }: { environmentId: string }) => rows.find(r => r.id === environmentId),
     },
   } as unknown as BbPluginApi["sdk"];
-  const open = agentEnvironments(sdk, agentProjects(sdk));
-  return { agent, root, rows, pick: (tab = "LABX01", expectedId?: string) => open(root, tab, agent, expectedId) };
+  const open = agentEnvironments(sdk, agentProjects(sdk), async (target, tab) => {
+    if (state.broken) throw new Error("@Editor does not deploy.");
+    // The folder must be there: it is what tells Duet where to deploy.
+    deepStrictEqual(await readdir(join(root, "int_" + tab, target.name)), []);
+    deployed.push(tab);
+  });
+  return { agent, root, rows, deployed, state, pick: (tab = "LABX01", expectedId?: string) => open(root, tab, agent, expectedId) };
 }
 
 test("one environment per agent and tab, including concurrent first selections", async t => {
-  const { rows, pick, agent } = await fixture(t);
+  const { rows, pick, deployed } = await fixture(t);
   const [one, two] = await Promise.all([pick(), pick("LABX01", "project")]);
   deepStrictEqual(one, two);
   await rejects(pick("LABX01", "wrong-project"), /--agent/);
@@ -53,11 +58,19 @@ test("one environment per agent and tab, including concurrent first selections",
   deepStrictEqual(await pick("LABX02"), { projectId: "project", environmentId: "env-1", directory: rows[1].path });
   equal(rows.length, 2);
   equal(one.directory, rows[0].path);
-  for (const row of rows) {
-    for (const layer of [".agents", ".claude", ".codex"]) {
-      equal(await realpath(join(row.path, layer)), join(agent.path, layer));
-    }
-  }
+  // Every launch deploys, and only into the folder of its own intent.
+  deepStrictEqual(deployed, ["LABX01", "LABX01", "LABX02"]);
+});
+
+test("an agent that does not deploy gets no environment and does not start on old files", async t => {
+  const { rows, pick, state } = await fixture(t);
+  state.broken = true;
+  await rejects(pick(), /does not deploy/);
+  equal(rows.length, 0);
+  state.broken = false;
+  await pick();
+  state.broken = true;
+  await rejects(pick(), /does not deploy/);
 });
 
 test("do not substitute another project or a failed environment", async t => {

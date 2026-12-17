@@ -79,11 +79,22 @@ function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; int
   async function submit(request: NewThreadRequest) {
     if (!choice.name) throw new Error("Choose an agent first.");
     if (choice.name !== MANUAL) {
+      if (error) throw new Error(error);
       if (!target || selection.current !== choice) throw new Error("Wait for the agent to be ready.");
       if (request.projectId !== target.projectId || request.environment.type !== "reuse" ||
         request.environment.environmentId !== target.environmentId) {
         throw new Error("BB has not selected this agent's environment yet. Check your agent and retry.");
       }
+      // The form may have been open for hours: deploy again right before the launch.
+      const current = await rpc.call("prepareAgent", { name: choice.name, tab, intentId }).catch((err: Error) => {
+        if (selection.current === choice) {
+          setTarget(undefined);
+          setError(String(err.message || err));
+        }
+        throw err;
+      });
+      if (current.environmentId !== target.environmentId || current.projectId !== target.projectId)
+        throw new Error("The agent's environment changed. Choose the agent again.");
     }
     // Recheck the displayed destination, never the server's last selected tab.
     const { intents, duetStatus } = await rpc.call("listIntents");

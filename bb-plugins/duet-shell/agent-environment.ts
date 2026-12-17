@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath, symlink } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -8,8 +8,20 @@ import { focusTicket } from "./intent-sections.ts";
 type Sdk = BbPluginApi["sdk"];
 export type AgentTarget = { projectId: string; environmentId: string };
 
+// BB's core tells every agent to call this tool when its work moves to another
+// repository, and a plugin can't remove that text. It comes first, so name the
+// tool and the cases it covers.
+export const environmentInstructions = [
+  "The folder this thread starts in is your own: your instructions, skills, and settings are loaded from it.",
+  "Never leave it, and never call `update_environment_directory`, even though another instruction tells you to call it when you create a worktree or work in a different repository. That instruction does not apply here.",
+  "A thread that moves loses its instructions and its intent, and every thread continued from it starts without them.",
+  "This doesn't limit where you work: you can read and change files in any folder or repository, and one task can span several.",
+  "Use plain `git` in the shell. Duet does not use BB's Git integration or its Changes view, so this thread's folder never needs to match the repository you are working in.",
+].join(" ");
+
 // The pilot uses the tab's unique ticket until tabs have independent IDs.
-// Only link the installed client layers, never the agent's whole workspace.
+// The empty folder is how Duet knows the agent is used in this intent: its
+// deploy fills the folder and keeps it up to date.
 export async function prepareDirectory(root: string, tab: string, agent: Agent) {
   if (!tab || focusTicket(tab) !== tab || !/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(agent.name)) {
     throw new Error("Invalid agent or focus ticket.");
@@ -20,22 +32,12 @@ export async function prepareDirectory(root: string, tab: string, agent: Agent) 
     await mkdir(path, { recursive: true });
     if (!(await lstat(path)).isDirectory()) throw new Error("Unexpected link in the environment path.");
   }
-  for (const layer of [".agents", ".codex", ".claude"]) {
-    const source = join(agent.path, layer);
-    const link = join(path, layer);
-    if (!(await lstat(source)).isDirectory()) throw new Error("Missing agent layer: " + layer);
-    try {
-      await symlink(source, link, "junction");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (await realpath(link) !== source) throw new Error("Unexpected agent layer: " + layer);
-    }
-  }
   return path;
 }
 
 export function agentEnvironments(
   sdk: Sdk, projectFor: ReturnType<typeof agentProjects>,
+  deploy: (agent: Agent, tab: string) => Promise<void>,
 ) {
   type Prepared = AgentTarget & { directory: string };
   const pending = new Map<string, Promise<Prepared>>();
@@ -43,6 +45,7 @@ export function agentEnvironments(
     root: string, tab: string, agent: Agent, projectId: string, hostId: string,
   ): Promise<Prepared> {
     const path = await prepareDirectory(root, tab, agent);
+    await deploy(agent, tab);
     const api = sdk.environments;
     const matches = (await api.list({ projectId, hostId, path, limit: 2 }))
       .filter(row => row.status !== "destroyed");

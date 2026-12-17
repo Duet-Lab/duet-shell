@@ -1,5 +1,5 @@
-import { agentProjects, agentWorkspace, listAgents } from "./agent-target";
-import { agentEnvironments, type AgentTarget } from "./agent-environment";
+import { agentProjects, agentWorkspace, deployAgent, listAgents } from "./agent-target";
+import { agentEnvironments, environmentInstructions, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, tabInstructions } from "./duet-spawn";
 import { locate, parseAlphaAddress, type Location } from "./alpha-links";
@@ -479,7 +479,10 @@ export default async function plugin(bb: BbPluginApi) {
     }));
 
   const projectFor = agentProjects(bb.sdk);
-  const prepare = agentEnvironments(bb.sdk, projectFor);
+  const prepare = agentEnvironments(bb.sdk, projectFor, (agent, tab) => {
+    if (availability.state !== "ready") throw new Error(availability.message);
+    return deployAgent(availability.backendUrl, agent, tab);
+  });
   const trust = codexTrust(bb.log);
   bb.cli.register(createDuetCli(bb.sdk, async () => {
     const { intents } = await refreshIntents();
@@ -508,7 +511,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.configure(({ pluginMetadata }) => ({
     tools: [],
     skills: [],
-    instructions: tabInstructions(pluginMetadata.tab),
+    instructions: `${tabInstructions(pluginMetadata.tab)}\n\n${environmentInstructions}`,
   }));
 
   bb.events.on("thread.created", async ({ thread }) => {
