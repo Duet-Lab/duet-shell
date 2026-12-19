@@ -9,7 +9,8 @@ import {
 import type { WorkspaceEntry, rpcContract } from "./server";
 import { useActiveIntent, useDuetReady } from "./active-intent";
 import { useHostInBbMarkup } from "./sidebar-host";
-import { WEB_SITES, useActiveMainView } from "./workspace-viewers";
+import { useActiveMainView } from "./workspace-viewers";
+import { WEB_SITES } from "./web-pages";
 import { intentSubPath } from "./intent-pages";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -238,7 +239,8 @@ function SidebarExtraSections() {
     [navigate, intent],
   );
 
-  if (!duetReady) return null;
+  // Classic BB and the navigator have no files of a ticket.
+  if (!duetReady || intent === null) return null;
 
   const activeSiteId = activeView?.kind === "web" && activeView.intentId === intent?.id
     ? activeView.id : null;
@@ -251,11 +253,11 @@ function SidebarExtraSections() {
         </h2>
         {intent?.path ? (
           <ProjectFiles key={JSON.stringify([intent.id, intent.path])} intentId={intent.id} rootPath={intent.path} />
-        ) : intent !== null ? (
+        ) : (
           <p className="px-2 py-1 text-xs text-muted-foreground">
-            No folder configured for this intent.
+            Duet found no folder for this ticket.
           </p>
-        ) : null}
+        )}
       </section>
 
       <section aria-label="Web Pages" className="min-w-0 px-2">

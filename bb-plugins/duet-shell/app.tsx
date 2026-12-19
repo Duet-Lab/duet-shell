@@ -1,9 +1,9 @@
 import { AlphaSource } from "./alpha-source";
 import { definePluginApp, type BbNavigate } from "@get-bb/plugin-sdk/app";
 import { IntentTabsOverlay, visibleIntentTabAt } from "./intent-tabs";
-import { activeIntent } from "./active-intent";
+import { askForNewThread, navigatorSelected } from "./active-intent";
+import { NavigatorPanel, NavigatorTree } from "./navigator";
 import { desktopPlatform, intentTabCommands, newThreadCommand } from "./intent-tab-commands";
-import { openNewThread } from "./intent-pages";
 import { IntentComposer } from "./intent-composer";
 import { ProjectFilesOverlay } from "./project-files";
 import { UsageGaugesOverlay } from "./usage-gauges";
@@ -20,11 +20,9 @@ export default definePluginApp((app) => {
   }
 
   app.commands.register(newThreadCommand<BbNavigate>((navigate) => {
-    // Without a tab on screen, as when Duet is offline, BB's own page is the way in.
-    const tab = activeIntent();
-    if (tab) openNewThread(navigate, tab);
-    else navigate.toCompose();
-  }));
+    // Without a ticket on screen, as in Classic BB or when Duet is offline, BB's own page is the way in.
+    if (!askForNewThread()) navigate.toCompose();
+  }, () => !navigatorSelected()));
 
   app.slots.navPanel({
     id: "new-thread",
@@ -33,6 +31,15 @@ export default definePluginApp((app) => {
     path: "new-thread",
     experimental_hideFromNavigation: true,
     component: IntentComposer,
+  });
+  app.slots.navPanel({
+    id: "navigator",
+    title: "Businesses",
+    icon: "Plus",
+    path: "navigator",
+    experimental_hideFromNavigation: true,
+    experimental_sidebar: NavigatorTree,
+    component: NavigatorPanel,
   });
   app.slots.fileOpener({ id:"alpha-source", title:"Duet: location in source", extensions:[], component:AlphaSource });
   app.slots.navPanel({

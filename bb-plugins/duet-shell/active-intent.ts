@@ -1,32 +1,31 @@
 import { useSyncExternalStore } from "react";
-import type { IntentTab } from "./intent-sections";
+import type { OpenRequest } from "./open-ticket";
+import type { OpenableTab } from "./tabs";
+import { PLUS, type Selection } from "./window-tabs";
 
-type ActiveIntent = Pick<IntentTab, "id" | "sectionId" | "path" | "ticket" | "name" | "emoji"> | null;
-let active: ActiveIntent = null;
-let duetReady = false;
+// What this window has selected, for the parts of the plugin outside the bar.
+interface WindowTab {
+  selection: Selection | null;
+  /** The selected tab, when it stands for a ticket. */
+  tab: OpenableTab | null;
+  duetReady: boolean;
+}
+
+let current: WindowTab = { selection: null, tab: null, duetReady: false };
 const listeners = new Set<() => void>();
 
-function notify() {
+const shown = ({ selection, tab, duetReady }: WindowTab) =>
+  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.path, tab.root, tab.name, tab.emoji]]);
+
+export function publishWindowTab(next: WindowTab) {
+  const same = shown(current) === shown(next);
+  // Keep the object when nothing visible changed, so that nobody renders again.
+  if (same) return;
+  current = next;
   for (const listener of listeners) listener();
 }
 
-export function publishActiveIntent(next: ActiveIntent) {
-  if (active?.id === next?.id && active?.sectionId === next?.sectionId && active?.path === next?.path &&
-      active?.ticket === next?.ticket && active?.name === next?.name &&
-      active?.emoji === next?.emoji) return;
-  active = next;
-  notify();
-}
-
-export function activeIntent(): ActiveIntent {
-  return active;
-}
-
-export function publishDuetReady(next: boolean) {
-  if (duetReady === next) return;
-  duetReady = next;
-  notify();
-}
+export const navigatorSelected = (): boolean => current.selection === PLUS;
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -35,10 +34,46 @@ function subscribe(listener: () => void) {
   };
 }
 
-export function useActiveIntent(): ActiveIntent {
-  return useSyncExternalStore(subscribe, () => active, () => null);
+export function useActiveIntent(): OpenableTab | null {
+  return useSyncExternalStore(subscribe, () => current.tab, () => null);
 }
 
 export function useDuetReady(): boolean {
-  return useSyncExternalStore(subscribe, () => duetReady, () => false);
+  return useSyncExternalStore(subscribe, () => current.duetReady, () => false);
+}
+
+/** The ticket is there, but its tab didn't open. Asking for a new ticket again would make a second one. */
+export class TicketNotShownError extends Error {
+  readonly ticket: string;
+  constructor(ticket: string, reason: string) {
+    super(`${ticket} is there, but its tab didn't open. ${reason}`);
+    this.ticket = ticket;
+  }
+}
+
+// The bar owns the selection. Other parts ask it to open a ticket.
+let opener: ((request: OpenRequest) => Promise<void>) | null = null;
+
+export function registerTicketOpener(open: (request: OpenRequest) => Promise<void>) {
+  opener = open;
+  return () => {
+    if (opener === open) opener = null;
+  };
+}
+
+// A request for a new thread counts as the person's choice, whichever way it comes.
+let formOpener: (() => boolean) | null = null;
+
+export function registerFormOpener(open: () => boolean) {
+  formOpener = open;
+  return () => {
+    if (formOpener === open) formOpener = null;
+  };
+}
+
+/** Show the new thread form of the tab on screen. False without a tab of a ticket. */
+export const askForNewThread = (): boolean => formOpener?.() ?? false;
+
+export function openTicketInTab(request: OpenRequest): Promise<void> {
+  return opener ? opener(request) : Promise.reject(new Error("The tab bar isn't ready yet."));
 }

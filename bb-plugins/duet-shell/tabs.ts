@@ -1,0 +1,124 @@
+// Focus tabs as Duet describes them. Duet owns the tabs and their order; the
+// plugin shows them and adds only what BB knows: whether the section exists.
+
+export type TabPlace = "pinned" | "active" | "basket";
+
+/** The last page of a tab, as saved with its ticket. */
+export type SavedPage = { file: string } | { url: string; scroll?: number } | { thread: string };
+
+/** A tab in an answer of Duet. */
+export interface DuetTab {
+  ticket: string;
+  place: TabPlace;
+  sectionId: string | null;
+  name: string | null;
+  icon: string;
+  color: string | null;
+  filesRoot: { address: string; path: string } | null;
+  shelf: "work" | "backlog" | "archive" | null;
+  paused: string | null;
+  page: SavedPage | null;
+  errors: string[];
+}
+
+export interface IntentTab {
+  /** The ticket number: a ticket has at most one tab. */
+  id: string;
+  place: TabPlace;
+  /** Null when the tab can't open; `errors` says why. */
+  sectionId: string | null;
+  name: string;
+  emoji: string;
+  color: string | null;
+  /** The alpha address of the Project Files folder, e.g. `@DuetLab`. */
+  path: string | null;
+  /** The same folder on this machine. */
+  root: string | null;
+  archived: boolean;
+  paused: string | null;
+  page: SavedPage | null;
+  errors: string[];
+}
+
+/** A tab that has its BB section. Only such a tab shows threads. */
+export type OpenableTab = IntentTab & { sectionId: string };
+
+const SAFE_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+// Duet ticket numbers, never free-form text from writable thread metadata.
+export function focusTicket(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^@?[A-Z]{3}[A-Z0-9][0-9]{2}$/.test(value)) return;
+  return value.replace(/^@/, "");
+}
+
+export function toIntentTab(tab: DuetTab): IntentTab {
+  return {
+    id: tab.ticket,
+    place: tab.place,
+    sectionId: tab.sectionId,
+    name: tab.name || tab.ticket,
+    emoji: tab.icon,
+    color: tab.color && SAFE_COLOR_RE.test(tab.color) ? tab.color : null,
+    path: tab.filesRoot?.address ?? null,
+    root: tab.filesRoot?.path ?? null,
+    archived: tab.shelf === "archive",
+    paused: tab.paused,
+    page: tab.page,
+    errors: tab.errors,
+  };
+}
+
+export function isOpenable(tab: IntentTab): tab is OpenableTab {
+  return tab.sectionId !== null;
+}
+
+/** A tab that can take a thread, or the reason there is none. */
+export function tabForTicket(tabs: readonly IntentTab[], ticket: string): OpenableTab {
+  const tab = tabs.find(({ id }) => id === ticket);
+  if (!tab) throw new Error(`${ticket} has no tab. Open it from the navigator first.`);
+  if (!isOpenable(tab)) throw new Error(`The tab of ${ticket} can't open: ${tab.errors[0] ?? "it has no BB section."}`);
+  return tab;
+}
+
+// The BB section alone says which tab shows a thread. The ticket in the metadata
+// is a record of where the thread was created, for finding it later.
+export function threadDestination(tabs: readonly IntentTab[], ticket: string) {
+  const { sectionId } = tabForTicket(tabs, ticket);
+  return { sectionId, pluginMetadata: { tab: ticket } };
+}
+
+export function ticketForSection(
+  tabs: readonly IntentTab[], sectionId: string | null | undefined,
+): string | undefined {
+  return sectionId ? tabs.find((tab) => tab.sectionId === sectionId)?.id : undefined;
+}
+
+/** Put the tabs where Duet's answer to a move says they are, without waiting for the next full answer. */
+export function applyPlaces(
+  tabs: readonly IntentTab[], { pinned, active }: { pinned: readonly string[]; active: readonly string[] },
+): IntentTab[] {
+  const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+  const row = (ids: readonly string[], place: TabPlace) =>
+    ids.flatMap((id) => byId.get(id) ?? []).map((tab): IntentTab => ({ ...tab, place, paused: null }));
+  const listed = new Set([...pinned, ...active]);
+  const basket = tabs.filter(({ id }) => !listed.has(id)).map((tab): IntentTab =>
+    tab.place === "basket" ? tab : { ...tab, place: "basket", paused: new Date().toISOString() });
+  basket.sort((a, b) => Date.parse(b.paused ?? "1970-01-01") - Date.parse(a.paused ?? "1970-01-01"));
+  return [...row(pinned, "pinned"), ...row(active, "active"), ...basket];
+}
+
+/** Where a move leaves the tabs on the bar. Duet does the same; this shows the result before it answers. */
+export function movedPlaces(
+  tabs: readonly IntentTab[], id: string, to: TabPlace, before?: string | null,
+): { pinned: string[]; active: string[] } {
+  const row = (place: TabPlace) => tabs.filter((tab) => tab.place === place).map((tab) => tab.id);
+  const places = { pinned: row("pinned"), active: row("active") };
+  const from = tabs.find((tab) => tab.id === id)?.place;
+  if (!from || from === "basket" || (from === "pinned" && to === "basket")) return places;
+  if (from === to && (before === undefined || before === id)) return places;
+  const rest = { pinned: places.pinned.filter((row) => row !== id), active: places.active.filter((row) => row !== id) };
+  if (to === "basket") return rest;
+  const at = before ? rest[to].indexOf(before) : -1;
+  rest[to].splice(at < 0 ? rest[to].length : at, 0, id);
+  return rest;
+}

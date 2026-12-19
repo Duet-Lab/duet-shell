@@ -1,16 +1,17 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
-import type { IntentTab } from "./intent-sections.ts";
+import type { IntentTab } from "./tabs.ts";
 import type { ThreadRow } from "./thread-section.ts";
 import { threadTickets } from "./thread-ticket.ts";
 
 type Row = ThreadRow & { archived?: boolean };
 
 function fixture(rows: Row[], metadata: Record<string, Record<string, string>> = {}) {
-  const tab = (id: string, ticket: string | undefined, sectionId: string): IntentTab => ({
-    id, fileName: id, name: id, ticket, sectionId, emoji: "", color: null, path: null,
+  const tab = (id: string, sectionId: string | null): IntentTab => ({
+    id, place: "active", sectionId, name: id, emoji: "", color: null, path: null, root: null,
+    archived: false, paused: null, page: null, errors: [],
   });
-  const state = { tabs: [tab("sun", "@LABX01", "sun"), tab("moon", "LABX02", "moon"), tab("plain", undefined, "plain")] };
+  const state = { tabs: [tab("LABX01", "sun"), { ...tab("LABX02", "moon"), place: "basket" }, tab("LABX03", null)] as IntentTab[] };
   const sdk = {
     get: async ({ threadId }: { threadId: string }) => {
       const row = rows.find(({ id }) => id === threadId);
@@ -43,7 +44,6 @@ test("a thread BB creates gets the ticket of its tab once", async () => {
   await tickets.record(row("launched", "sun"));
   await tickets.record(row("classic", null));
   await tickets.record(row("untracked", "user section"));
-  await tickets.record(row("no ticket", "plain"));
   deepStrictEqual(metadata, { launched: { tab: "LABX02" }, fork: { tab: "LABX02" }, side: { tab: "LABX01" } });
   // The tab or its section can go: the record stays.
   state.tabs = [];

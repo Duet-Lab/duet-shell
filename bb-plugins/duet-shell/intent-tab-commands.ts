@@ -43,11 +43,12 @@ export function watchIntentModifier(
  * same default shortcut, so it works once the person clears that one:
  * `bb settings keyboard set thread.new disabled`.
  */
-export function newThreadCommand<Navigate>(open: (navigate: Navigate) => void) {
+export function newThreadCommand<Navigate>(open: (navigate: Navigate) => void, isAvailable: () => boolean = () => true) {
   return {
     id: "new-thread",
     title: "New thread in this Intent Tab",
     defaultShortcut: { key: "n", mod: true },
+    isAvailable,
     run: ({ navigate }: { navigate: Navigate }) => open(navigate),
   };
 }

@@ -1,6 +1,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { callDuet } from "./duet-api.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["create"]>>;
@@ -69,16 +70,16 @@ export async function checkAgent(name: string, root: string): Promise<Agent> {
 // Every launch deploys first, so a thread always starts on the current sources.
 // An agent that does not build does not start: its folder may still hold the
 // previous version, and running that would hide the error.
-export async function deployAgent(backendUrl: string, agent: Agent, tab: string) {
-  const response = await fetch(backendUrl + "/deploy-instructions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ workspace_path: "@" + agent.name, focus_tab: tab }),
-    signal: AbortSignal.timeout(30000),
-  });
-  const report = await response.json().catch(() => ({}));
-  if (response.ok && report.status === "ok") return;
-  const reason = String(report.error ?? report.reason ?? `HTTP ${response.status}`).replace(/^Error: /, "");
+export async function deployAgent(backendUrl: string, agent: Agent, ticket: string): Promise<string> {
+  let reason: string;
+  try {
+    const { status, path, reason: unknown } = await callDuet<{ status: string; path?: unknown; reason?: string }>(
+      backendUrl, "/deploy-instructions", { body: { workspace_path: "@" + agent.name, ticket } });
+    if (status === "ok" && typeof path === "string" && isAbsolute(path)) return path;
+    reason = unknown ?? "Duet didn't say where the agent's folder is.";
+  } catch (error) {
+    reason = error instanceof Error ? error.message : String(error);
+  }
   refuse(`@${agent.name} does not deploy. ${reason}`);
 }
 

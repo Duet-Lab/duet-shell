@@ -93,9 +93,9 @@ test("a legacy prompt or an imported agent is not a target", async (t) => {
   }
 });
 
-test("a deploy names the agent and the intent, and its refusal reaches the caller", async (t) => {
+test("a deploy names the agent and the ticket, says where the agent's folder is, and passes a refusal on", async (t) => {
   const seen: unknown[] = [];
-  let reply: [number, unknown] = [200, { status: "ok" }];
+  let reply: [number, unknown] = [200, { status: "ok", path: "/data/ABC/ABCX01/Editor" }];
   const server = createServer((request, response) => {
     let body = "";
     request.on("data", chunk => { body += chunk; }).on("end", () => {
@@ -107,10 +107,12 @@ test("a deploy names the agent and the intent, and its refusal reaches the calle
   t.after(() => server.close());
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const run = () => deployAgent(url, { name: "Editor", path: "/agents/Editor" }, "ABCX01");
-  await run();
-  deepStrictEqual(seen, [["POST", "/deploy-instructions", { workspace_path: "@Editor", focus_tab: "ABCX01" }]]);
+  equal(await run(), "/data/ABC/ABCX01/Editor");
+  deepStrictEqual(seen, [["POST", "/deploy-instructions", { workspace_path: "@Editor", ticket: "ABCX01" }]]);
   reply = [422, { error: "Error: @Editor/prompt.md: invalid Mustache template", code: "AGENT_BUILD_ERROR" }];
   await rejects(run(), /: @Editor does not deploy\. @Editor\/prompt\.md: invalid Mustache template$/);
   reply = [200, { status: "unknown", reason: "not_a_workspace_folder" }];
   await rejects(run(), /not_a_workspace_folder/);
+  reply = [200, { status: "ok" }];
+  await rejects(run(), /didn't say where/);
 });

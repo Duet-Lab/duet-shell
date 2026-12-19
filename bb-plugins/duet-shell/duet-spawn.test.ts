@@ -3,6 +3,7 @@ import test from "node:test";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { ModelCheckError } from "./model-catalog.ts";
 import { createDuetCli } from "./duet-spawn.ts";
+import type { IntentTab } from "./tabs.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
@@ -32,9 +33,9 @@ function fixture() {
         },
       ],
     ]),
-    intents: ["LABX01", "@LABX02"].map((ticket, i) => ({
-      ticket, sectionId: "section-" + i, id: String(i),
-      fileName: "intent.yaml", emoji: "", name: "Name", path: null, color: null,
+    intents: ["LABX01", "LABX02"].map((id, i): IntentTab => ({
+      id, sectionId: "section-" + i, place: "active", emoji: "", name: "Name", path: null, root: null, color: null,
+      archived: false, paused: null, page: null, errors: [],
     })),
     afterPreparation: () => {},
     unconfirmed: false,
@@ -97,7 +98,6 @@ function fixture() {
     sdk as unknown as Sdk,
     async () => ({
       intents: state.intents,
-      intentsDir: "/intents",
       async prepareAgent(name, tab, providerId, expectedId) {
         equal(providerId, "echo");
         prepared.push({ name, tab, expectedId });
@@ -266,7 +266,7 @@ test("the error explains what to fix; retrying creates exactly one child", async
   equal(calls[0].parentThreadId, "parent");
 });
 
-test("Classic BB or ambiguous section prevents inheritance, never an explicit independent launch", async () => {
+test("a thread of Classic BB or of a tab that can't open gives no tab to inherit, but an explicit launch works", async () => {
   const { run, state, calls } = fixture();
   for (const sectionId of [null, "classic-user-section"]) {
     state.callerSectionId = sectionId;
@@ -276,7 +276,8 @@ test("Classic BB or ambiguous section prevents inheritance, never an explicit in
     equal((await run([...selection, "Task"])).exitCode, 1);
   }
   state.callerSectionId = "section-0";
-  state.intents.push({ ...state.intents[0], id: "copy" });
+  // Two tabs name one section: Duet gives neither of them the section.
+  state.intents[0] = { ...state.intents[0], sectionId: null, errors: ["Two tabs name the same section."] };
   equal((await run([...selection, "Task"])).exitCode, 1);
   equal(calls.length, 0);
   equal((await run([...selection, "--tab", "LABX02", "Task"])).exitCode, 0);

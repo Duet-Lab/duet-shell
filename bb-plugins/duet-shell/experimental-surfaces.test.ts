@@ -27,6 +27,7 @@ const AUDITED_EXPERIMENTAL_SURFACES = [
   "experimental_providerBridge",
   "experimental_registerAcpDialect",
   "experimental_showErrorToast",
+  "experimental_sidebar",
   "experimental_useActiveComposer",
   "experimental_useCommandShortcut",
   "experimental_usePageTitle",

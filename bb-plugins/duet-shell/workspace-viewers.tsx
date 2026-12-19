@@ -19,7 +19,9 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { AlphaDocument } from "./alpha-document";
 import { useActiveIntent } from "./active-intent";
-import { intentPages, openNewThread, webAddress, type ViewerPage } from "./intent-pages";
+import { intentSubPath, webAddress, type ViewerPage } from "./intent-pages";
+import { watchScroll } from "./web-scroll";
+import { holdPlace, intentPages, placeReached, reportWebScroll, savedWebPlace, waitingPlace, WEB_SITES, webTabId, type WebPlace } from "./web-pages";
 import {
   cancelReclaimHostFocus,
   reclaimHostFocus,
@@ -29,20 +31,6 @@ import {
 import type { WorkspaceFileResult, rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
-
-export interface WebSiteBookmark {
-  id: string;
-  label: string;
-  url: string;
-}
-
-export const WEB_SITES: readonly WebSiteBookmark[] = [
-  {
-    id: "google",
-    label: "google.com",
-    url: "https://www.google.com",
-  },
-];
 
 // ---------------------------------------------------------------------------
 // Active main-area viewer state so sidebar items highlight while open.
@@ -58,12 +46,14 @@ function setActiveMainView(next: ActiveMainView): void {
     ((currentMainView?.kind === "file" &&
       next?.kind === "file" &&
       currentMainView.path === next.path &&
+      currentMainView.root === next.root &&
       currentMainView.intentId === next.intentId) ||
       (currentMainView?.kind === "web" &&
         next?.kind === "web" &&
         currentMainView.id === next.id &&
         currentMainView.intentId === next.intentId &&
-        currentMainView.url === next.url))
+        currentMainView.url === next.url &&
+        currentMainView.touched === next.touched))
   ) {
     return;
   }
@@ -111,7 +101,7 @@ function decodeIntentSubPath(subPath: string): { path: string; intentId?: string
   const decoded = decodeSubPath(subPath);
   const [prefix, intentId, ...parts] = decoded.split("/");
   // Old links have no intent prefix.
-  return prefix === "intent" && intentId && parts.length > 0
+  return prefix === "intent" && intentId
     ? { path: parts.join("/"), intentId }
     : { path: decoded };
 }
@@ -327,12 +317,6 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
   const [documentRoot, setDocumentRoot] = useState<{ id: string; root: string } | null>(null);
   const documentIntentId = intentId ?? activeIntent?.id;
   useEffect(() => {
-    if (!error || !activeIntent || documentIntentId !== activeIntent.id) return;
-    const page = intentPages.get(activeIntent);
-    if (page?.kind !== "file" || page.path !== filePath) return;
-    openNewThread(navigate, activeIntent, true);
-  }, [activeIntent, documentIntentId, error, filePath, navigate]);
-  useEffect(() => {
     if (!documentIntentId || (activeIntent?.id === documentIntentId && activeIntent.path)) return;
     let current = true;
     rpc.call("listIntents",null).then(({ intents }) => {
@@ -341,35 +325,45 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     }).catch(() => {});
     return () => { current=false; };
   },[rpc,documentIntentId,activeIntent]);
-  const alphaRoot = documentIntentId === activeIntent?.id ? activeIntent?.path :
-    documentRoot?.id === documentIntentId ? documentRoot?.root : null;
+  const alphaRoot = activeIntent && documentIntentId === activeIntent.id ? activeIntent.path :
+    documentRoot?.id === documentIntentId ? documentRoot?.root : undefined;
+  // The address has no root in it. If the ticket changes its first workspace, the same
+  // name would open another document, so this one closes and the new folder is shown.
+  const openedRoot = useRef<string | null | undefined>(undefined);
+  openedRoot.current ??= alphaRoot;
+  const root = openedRoot.current;
+  const moved = Boolean(filePath && documentIntentId && root && alphaRoot && alphaRoot !== root);
+  useEffect(() => {
+    if (moved) navigate.toPluginPanel("file", { subPath: intentSubPath(documentIntentId!, ""), replace: true });
+  }, [moved, navigate, documentIntentId]);
   const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(
     "preview",
   );
 
   useEffect(() => {
-    if (!filePath || !documentIntentId) {
+    // Until the folder is known, the document isn't a page of any tab.
+    if (!filePath || !documentIntentId || root === undefined) {
       setActiveMainView(null);
       return;
     }
-    setActiveMainView({ kind: "file", path: filePath, intentId: documentIntentId });
+    setActiveMainView({ kind: "file", path: filePath, intentId: documentIntentId, root });
     return () => {
       setActiveMainView(null);
     };
-  }, [documentIntentId, filePath]);
+  }, [documentIntentId, filePath, root]);
 
   const resolvedRequest = useMemo(
     () =>
-      filePath && documentIntentId
-        ? { path: filePath, intentId: documentIntentId }
+      filePath && documentIntentId && !moved
+        ? { path: filePath, intentId: documentIntentId, ...(root ? { root } : {}) }
         : null,
-    [filePath, documentIntentId],
+    [filePath, documentIntentId, root, moved],
   );
 
   const requestSeqRef = useRef(0);
 
   const fetchDocument = useCallback(
-    (req: { path: string; intentId: string }, mode: "initial" | "reload" | "refresh") => {
+    (req: { path: string; intentId: string; root?: string }, mode: "initial" | "reload" | "refresh") => {
       const seq = ++requestSeqRef.current;
       if (mode !== "refresh") setIsLoading(true);
       rpc.call("readWorkspaceFile", req).then(
@@ -660,7 +654,7 @@ export function hasBlockingModalOverlay(): boolean {
   if (typeof document === "undefined") return false;
   return (
     document.querySelector(
-      '[role="dialog"][data-state="open"], [aria-modal="true"], [data-sidebar-shelf="open"]',
+      '[role="dialog"][data-state="open"], [aria-modal="true"], [data-sidebar-shelf="open"], [data-duet-menu]',
     ) !== null
   );
 }
@@ -697,39 +691,48 @@ export function useWebPageTitle({
   };
 }
 
-export function webTabId(intentId: string, siteId: string) {
-  return `duet-shell-web:${encodeURIComponent(intentId)}:${siteId}`;
-}
-
 export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
   const active = useActiveIntent();
   const intentId = decodeIntentSubPath(subPath).intentId ?? active?.id ?? "";
   const { siteId, initialUrl } = resolveSiteFromSubPath(subPath);
+  // The address comes with the tab. Opening the bookmark first would lose the place.
+  if (!active) {
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
+        Select a focus tab to see its web pages.
+      </div>
+    );
+  }
   const tabId = webTabId(intentId, siteId);
-  const page = active?.id === intentId ? intentPages.get(active) : undefined;
-  const saved = page?.kind === "web" && page.id === siteId ? webAddress(page.url) : null;
-  return <WebViewer key={tabId} tabId={tabId} intentId={intentId} siteId={siteId}
-    initialUrl={saved ?? initialUrl} restoring={saved !== null} />;
+  return <WebViewer key={tabId} tabId={tabId} intentId={intentId} siteId={siteId} initialUrl={initialUrl}
+    place={() => {
+      const restored = waitingPlace(tabId);
+      if (restored || active.id !== intentId) return { restored };
+      const page = intentPages.get(active);
+      if (page?.kind === "web" && page.id === siteId) return { url: webAddress(page.url) ?? undefined };
+      return { restored: page ? undefined : savedWebPlace(active.page, siteId) };
+    }} />;
 }
 
-function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
+function WebViewer({ tabId, intentId, siteId, initialUrl, place }: {
   tabId: string;
   intentId: string;
   siteId: string;
   initialUrl: string;
-  restoring: boolean;
+  /** Where to open the site: the place saved with the ticket, or the address this window remembers. */
+  place: () => { restored?: WebPlace; url?: string };
 }) {
   const navigate = useBbNavigate();
-  const activeIntent = useActiveIntent();
-  const [startUrl] = useState(initialUrl);
+  const [{ restored, url: remembered }] = useState(place);
+  const startUrl = restored?.url ?? remembered ?? initialUrl;
   const threadScopeId = "duet-shell-web";
 
   const [desktopBrowser] = useState(getDesktopBrowser);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<DesktopBrowserBounds | null>(null);
 
-  const [currentUrl, setCurrentUrl] = useState(initialUrl);
-  const [addressInput, setAddressInput] = useState(initialUrl);
+  const [currentUrl, setCurrentUrl] = useState(startUrl);
+  const [addressInput, setAddressInput] = useState(startUrl);
   const [browserState, setBrowserState] = useState<DesktopBrowserState | null>(
     null,
   );
@@ -737,18 +740,28 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
     hasBlockingModalOverlay,
   );
 
+  // Until the person touches the page, a change of address is the site's own doing.
+  const [touched, setTouched] = useState(false);
+  const cancelRestore = useRef<(() => void) | undefined>(undefined);
   useEffect(() => {
-    setActiveMainView({ kind: "web", id: siteId, intentId, url: currentUrl });
+    setActiveMainView({ kind: "web", id: siteId, intentId, url: currentUrl, touched });
     return () => {
       setActiveMainView(null);
     };
-  }, [siteId, intentId, currentUrl]);
+  }, [siteId, intentId, currentUrl, touched]);
 
   useEffect(() => {
-    if (!restoring || activeIntent?.id !== intentId || !browserState?.errorText ||
-        browserState.isLoading || browserState.url !== startUrl) return;
-    openNewThread(navigate, activeIntent, true);
-  }, [restoring, browserState, startUrl, intentId, activeIntent, navigate]);
+    if (desktopBrowser === null) return;
+    if (restored) holdPlace(tabId, restored);
+    // A saved page without a position was left at its top.
+    const restore = restored ? { url: restored.url, scroll: restored.scroll ?? 0 } : null;
+    const scroll = watchScroll(desktopBrowser, tabId, restore, (report) => {
+      if ("touched" in report) setTouched(true);
+      else reportWebScroll(intentId, siteId, report);
+    });
+    cancelRestore.current = scroll?.cancelRestore;
+    return scroll?.dispose;
+  }, [desktopBrowser, tabId, intentId, siteId, restored]);
 
   // Hide the native Electron WebContentsView while modals (e.g. Cmd+K palette) are open.
   useEffect(() => {
@@ -787,14 +800,6 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
 
     const visible = !hasBlockingModalOverlay();
     if (visible) cancelReclaimHostFocus();
-    desktopBrowser.attach({
-      tabId,
-      threadId: threadScopeId,
-      url: startUrl,
-      bounds: initialBounds,
-      visible,
-    });
-
     const syncBounds = () => {
       const target = containerRef.current;
       if (target === null) return;
@@ -805,13 +810,38 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
       }
     };
 
+    let checked = restored === undefined;
+    // The address this tab is being sent away from, until the browser has left it.
+    let leaving: { url: string; loading: boolean } | null = null;
     const unsubscribeState = desktopBrowser.onState((state) => {
       if (state.tabId !== tabId) return;
       setBrowserState(state);
-      if (webAddress(state.url)) {
-        setCurrentUrl(state.url);
-        setAddressInput(state.url);
+      const url = webAddress(state.url);
+      if (!url) return;
+      if (!checked && url !== webAddress(startUrl)) {
+        // BB kept this page alive under the same key, at another address.
+        leaving = { url, loading: false };
+        desktopBrowser.navigate({ tabId, url: startUrl });
       }
+      checked = true;
+      if (leaving) {
+        const left = url !== leaving.url || (leaving.loading && !state.isLoading);
+        leaving.loading ||= state.isLoading;
+        // Still the previous document: the person isn't there.
+        if (!left) return;
+        leaving = null;
+      }
+      if (!state.isLoading && !state.errorText) placeReached(tabId);
+      setCurrentUrl(state.url);
+      setAddressInput(state.url);
+    });
+
+    desktopBrowser.attach({
+      tabId,
+      threadId: threadScopeId,
+      url: startUrl,
+      bounds: initialBounds,
+      visible,
     });
 
     const raf = requestAnimationFrame(syncBounds);
@@ -833,7 +863,7 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
       desktopBrowser.setVisible({ tabId, visible: false });
       reclaimHostFocus(desktopBrowser);
     };
-  }, [desktopBrowser, tabId, startUrl]);
+  }, [desktopBrowser, tabId, startUrl, restored]);
 
   useEffect(() => {
     if (desktopBrowser === null) return;
@@ -842,9 +872,17 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
     if (isModalOccluding) reclaimHostFocus(desktopBrowser);
   }, [desktopBrowser, tabId, isModalOccluding]);
 
+  /** The person leaves the page that was restored: the next one starts where it likes. */
+  const moveOn = () => {
+    setTouched(true);
+    placeReached(tabId);
+    cancelRestore.current?.();
+  };
+
   const handleSubmitAddress = (event: FormEvent) => {
     event.preventDefault();
     const targetUrl = normalizeUserUrl(addressInput);
+    moveOn();
     setCurrentUrl(targetUrl);
     setAddressInput(targetUrl);
     if (desktopBrowser !== null) {
@@ -863,7 +901,7 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
             <button
               type="button"
               disabled={!browserState?.canGoBack}
-              onClick={() => desktopBrowser.goBack(tabId)}
+              onClick={() => { moveOn(); desktopBrowser.goBack(tabId); }}
               title="Back"
               aria-label="Back"
               className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
@@ -873,7 +911,7 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
             <button
               type="button"
               disabled={!browserState?.canGoForward}
-              onClick={() => desktopBrowser.goForward(tabId)}
+              onClick={() => { moveOn(); desktopBrowser.goForward(tabId); }}
               title="Forward"
               aria-label="Forward"
               className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-35"
@@ -932,12 +970,11 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
           ) : null}
         </div>
       ) : (
-        <iframe
-          src={currentUrl}
-          title={siteId}
-          className="min-h-0 w-full flex-1 border-0 bg-background"
-          referrerPolicy="no-referrer-when-downgrade"
-        />
+        <div className="flex min-h-0 flex-1 items-center justify-center p-6 text-sm">
+          <a href={currentUrl} target="_blank" rel="noreferrer" className="break-all text-primary underline underline-offset-4">
+            {currentUrl}
+          </a>
+        </div>
       )}
     </div>
   );

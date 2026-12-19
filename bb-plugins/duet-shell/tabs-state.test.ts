@@ -1,0 +1,78 @@
+import { deepStrictEqual, equal, match } from "node:assert/strict";
+import test from "node:test";
+import type { DuetTab, IntentTab } from "./tabs.ts";
+import { createTabsState } from "./tabs-state.ts";
+
+const duetTab = (ticket: string, change: Partial<DuetTab> = {}): DuetTab => ({
+  ticket, place: "active", sectionId: `sec_${ticket}`, name: ticket, icon: "", color: "#1f6f43", filesRoot: null,
+  shelf: "work", paused: null, page: null, errors: [], ...change,
+});
+
+function fixture() {
+  const server = { tabs: [duetTab("A"), duetTab("B")], running: true, broken: false, gate: null as Promise<void> | null };
+  let changes = 0;
+  const state = createTabsState({
+    probe: async () => server.running ? { state: "ready", backendUrl: "http://duet" }
+      : { state: "backend-offline", backendUrl: "http://duet", message: "Duet Host is offline" },
+    sections: { check: async (tabs: readonly IntentTab[]) => [...tabs] },
+    fetchImpl: (async () => {
+      const body = JSON.stringify({ tabs: server.tabs, errors: [] });
+      await server.gate;
+      if (server.broken) throw new Error("stalled");
+      return new Response(body);
+    }) as typeof fetch,
+    changed: () => { changes += 1; },
+  });
+  return { server, state, changes: () => changes, ids: () => state.snapshot.intents.map(({ id, place }) => `${id}:${place}`) };
+}
+
+test("windows are woken only by what they show, not by the last page", async () => {
+  const { server, state, changes } = fixture();
+  await state.refresh();
+  equal(changes(), 1);
+  server.tabs = [duetTab("A", { page: { thread: "thr_1" } }), duetTab("B")];
+  await state.refresh();
+  equal(changes(), 1);
+  deepStrictEqual(state.snapshot.intents[0].page, { thread: "thr_1" });
+  server.tabs = [duetTab("A", { shelf: "archive" }), duetTab("B")];
+  await state.refresh();
+  equal(changes(), 2);
+});
+
+test("without an answer the bar stays and says so; without Duet there is no bar", async () => {
+  const { server, state, ids } = fixture();
+  await state.refresh();
+  server.broken = true;
+  await state.refresh();
+  deepStrictEqual(ids(), ["A:active", "B:active"]);
+  match(state.snapshot.errors[0], /out of date.*stalled/);
+  server.running = false;
+  await state.refresh();
+  deepStrictEqual([state.snapshot.duetStatus.state, ids()], ["backend-offline", []]);
+  Object.assign(server, { running: true, broken: false });
+  await state.refresh();
+  deepStrictEqual([state.snapshot.duetStatus.state, state.snapshot.errors, ids().length], ["ready", [], 2]);
+});
+
+test("an answer from before a move doesn't undo it", async () => {
+  const { server, state, ids } = fixture();
+  await state.refresh();
+  let release = () => {};
+  server.gate = new Promise((resolve) => { release = resolve; });
+  const late = state.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  state.moved({ pinned: [], active: ["B"] });
+  deepStrictEqual(ids(), ["B:active", "A:basket"]);
+  server.tabs = [duetTab("B"), duetTab("A", { place: "basket" })];
+  release();
+  await late;
+  deepStrictEqual(ids(), ["B:active", "A:basket"]);
+});
+
+test("a tab that came back stands at the end of the row, before the Basket", async () => {
+  const { server, state, ids } = fixture();
+  server.tabs = [duetTab("A"), duetTab("B", { place: "basket" }), duetTab("C", { place: "basket" })];
+  await state.refresh();
+  await state.known(duetTab("C"));
+  deepStrictEqual(ids(), ["A:active", "C:active", "B:basket"]);
+});

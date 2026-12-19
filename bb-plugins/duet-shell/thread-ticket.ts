@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { focusTicket, ticketForSection, type IntentTab } from "./intent-sections.ts";
+import { focusTicket, ticketForSection, type IntentTab } from "./tabs.ts";
 import { loadThreadSection, type ThreadRow } from "./thread-section.ts";
 
 type Threads = Pick<
@@ -33,9 +33,8 @@ export function threadTickets(threads: Threads, tabs: () => readonly IntentTab[]
     /** For threads created while the plugin or Duet wasn't running. Returns how many it filled. */
     async fill(signal?: AbortSignal) {
       let filled = 0;
-      for (const { sectionId, ticket: declared } of tabs()) {
-        const ticket = focusTicket(declared);
-        if (!ticket) continue;
+      for (const { sectionId, id: ticket } of tabs()) {
+        if (!sectionId) continue;
         for (const archived of [false, true]) {
           for (let offset = 0; ; offset += PAGE) {
             const page = await threads.list({

@@ -4,11 +4,11 @@ import type { AgentTarget } from "./agent-environment.ts";
 import { modelCatalog, ModelCheckError, type CatalogModel } from "./model-catalog.ts";
 import {
   focusTicket as ticket,
-  intentForTicket,
+  tabForTicket,
   threadDestination,
   ticketForSection,
   type IntentTab,
-} from "./intent-sections.ts";
+} from "./tabs.ts";
 import { loadThreadSection } from "./thread-section.ts";
 
 type Sdk = BbPluginApi["sdk"];
@@ -52,7 +52,6 @@ async function resolveCallerTab(
 
 export type LaunchContext = {
   intents: readonly IntentTab[];
-  intentsDir: string;
   prepareAgent(name: string, tab: string, providerId: string, expectedProjectId?: string): Promise<AgentTarget>;
 };
 
@@ -124,6 +123,29 @@ function textInput(prompt: string, plan: boolean): Input[number] {
 
 const string = (description: string) => ({ type: "string", description }) as const;
 const flag = (description: string) => ({ type: "boolean", description }) as const;
+
+/**
+ * Start a thread. BB either refuses, and then no thread exists, or doesn't
+ * confirm, and then one may: starting another would risk a duplicate.
+ */
+export function spawnThread(sdk: Pick<Sdk, "threads">, request: Parameters<Sdk["threads"]["spawn"]>[0]) {
+  return sdk.threads.spawn(request).catch((error: unknown) => {
+    // The SDK's HTTP error class isn't exported by the plugin runtime.
+    const status = error instanceof Error && "status" in error ? error.status : undefined;
+    if (typeof status === "number" && status >= 400 && status < 500 && status !== 408) {
+      const reason = detail(error).replace(/^HTTP \d{3}:\s*/, "");
+      const hint = status === 429 ? "Wait before retrying." :
+        status === 409 ? "Resolve the conflict before retrying." : "Correct the request before retrying.";
+      throw new PluginCliError(`BB rejected the launch (HTTP ${status}): ${reason}`, {
+        code: "spawn_rejected", hint,
+      });
+    }
+    throw new PluginCliError(`BB did not confirm the launch: ${detail(error)}`, {
+      code: "spawn_unconfirmed",
+      hint: "Check bb thread list before retrying to avoid a duplicate.",
+    });
+  });
+}
 
 export function createDuetCli(
   sdk: Sdk,
@@ -265,7 +287,7 @@ export function createDuetCli(
             );
             tab = resolved.tab;
           }
-          const intent = checkIntent(() => intentForTicket(context.intents, tab));
+          checkIntent(() => tabForTicket(context.intents, tab));
           const execution = await catalog.resolve(o.model, o.effort, signal);
           // A plugin command runs on the BB server, not necessarily on the caller's host.
           let callerHost: string | undefined;
@@ -351,16 +373,14 @@ export function createDuetCli(
           }
           // Preparing an environment and uploading files can outlive a tab edit.
           const latest = await refresh();
-          if (context.intentsDir !== latest.intentsDir)
-            invalid("Intent directory changed. Check the destination before retrying.");
-          const destination = checkIntent(() => threadDestination(latest.intents, tab, intent.id));
+          const destination = checkIntent(() => threadDestination(latest.intents, tab));
           if (
             !o.tab &&
             (await resolveCallerTab(sdk, latest.intents, threadId, o.child, signal)).tab !== tab
           )
             invalid("The calling thread's Intent Tab changed. Check the destination before retrying.");
           signal?.throwIfAborted();
-          const thread = await sdk.threads.spawn({
+          const thread = await spawnThread(sdk, {
             ...destination,
             ...execution,
             projectId,
@@ -377,21 +397,6 @@ export function createDuetCli(
             title: o.title,
             visibility: o.visibility,
             pinned: o.pinned || undefined,
-          }).catch((error: unknown) => {
-            // The SDK's HTTP error class isn't exported by the plugin runtime.
-            const status = error instanceof Error && "status" in error ? error.status : undefined;
-            if (typeof status === "number" && status >= 400 && status < 500 && status !== 408) {
-              const reason = detail(error).replace(/^HTTP \d{3}:\s*/, "");
-              const hint = status === 429 ? "Wait before retrying." :
-                status === 409 ? "Resolve the conflict before retrying." : "Correct the request before retrying.";
-              throw new PluginCliError(`BB rejected the launch (HTTP ${status}): ${reason}`, {
-                code: "spawn_rejected", hint,
-              });
-            }
-            throw new PluginCliError(`BB did not confirm the launch: ${detail(error)}`, {
-              code: "spawn_unconfirmed",
-              hint: "Check bb thread list before retrying to avoid a duplicate.",
-            });
           });
           return {
             exitCode: 0,

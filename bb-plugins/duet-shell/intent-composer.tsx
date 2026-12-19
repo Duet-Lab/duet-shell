@@ -8,7 +8,7 @@ import {
   type NewThreadRequest,
 } from "@get-bb/plugin-sdk/app";
 import { useActiveIntent } from "./active-intent";
-import { focusTicket, intentLabel, threadDestination } from "./intent-sections";
+import { threadDestination } from "./tabs";
 import { registerIntentDraft } from "./new-thread-entry";
 import { AgentPicker, MANUAL } from "./agent-picker";
 import type { AgentTarget } from "./agent-environment";
@@ -19,27 +19,26 @@ const chosenAgents = new Map<string, string>();
 
 export function IntentComposer() {
   const intent = useActiveIntent();
-  const tab = focusTicket(intent?.ticket);
-  if (!intent || !tab) {
-    return <p role="status" style={{ padding: 24 }}>Select an Intent Tab with a focus ticket.</p>;
+  if (!intent) {
+    return <p role="status" style={{ padding: 24 }}>Select a focus tab first.</p>;
   }
-  const label = intentLabel(intent);
-  const draftKey = `duet-shell:new-thread:${tab}:${intent.id}`;
+  const tab = intent.id;
+  const draftKey = `duet-shell:new-thread:${tab}`;
   return (
     <div style={{ height: "100%", overflow: "auto", padding: "0 20px" }}>
       <div style={{ maxWidth: 780, margin: "clamp(28px, 20vh, 200px) auto 32px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
           <span style={{ fontSize: 19 }}>{intent.emoji}</span>
-          <h2 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>{label}</h2>
+          <h2 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>{intent.name}</h2>
           <code style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{tab}</code>
         </div>
-        <Draft key={draftKey} draftKey={draftKey} tab={tab} intentId={intent.id} />
+        <Draft key={draftKey} draftKey={draftKey} tab={tab} />
       </div>
     </div>
   );
 }
 
-function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; intentId: string }) {
+function Draft({ draftKey, tab }: { draftKey: string; tab: string }) {
   const sdk = useSdk();
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -60,21 +59,21 @@ function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; int
   useEffect(() => {
     if (!choice.name || choice.name === MANUAL) return;
     let live = true;
-    rpc.call("prepareAgent", { name: choice.name, tab, intentId }).then(
+    rpc.call("prepareAgent", { name: choice.name, tab }).then(
       result => { if (live && selection.current === choice) setTarget(result); },
       err => { if (live && selection.current === choice) setError(String(err.message || err)); },
     );
     return () => { live = false; };
-  }, [rpc, choice, tab, intentId]);
+  }, [rpc, choice, tab]);
   const [focusRequest, refocus] = useReducer((value: number) => value + 1, 1);
   useLayoutEffect(() => {
     visible.current = true;
-    const unregister = registerIntentDraft(intentId, refocus);
+    const unregister = registerIntentDraft(tab, refocus);
     return () => {
       visible.current = false;
       unregister();
     };
-  }, [intentId]);
+  }, [tab]);
 
   async function submit(request: NewThreadRequest) {
     if (!choice.name) throw new Error("Choose an agent first.");
@@ -90,7 +89,6 @@ function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; int
       const current = await rpc.call("prepareAgent", {
         name: choice.name,
         tab,
-        intentId,
         providerId: request.providerId,
       }).catch((err: Error) => {
         if (selection.current === choice) {
@@ -105,7 +103,7 @@ function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; int
     // Recheck the displayed destination, never the server's last selected tab.
     const { intents, duetStatus } = await rpc.call("listIntents");
     if (duetStatus.state !== "ready") throw new Error(duetStatus.message);
-    const destination = threadDestination(intents, tab, intentId);
+    const destination = threadDestination(intents, tab);
     if (selection.current !== choice) throw new Error("Agent changed. Check your draft and send again.");
     return sdk.threads.spawn({ ...request, ...destination });
   }

@@ -1,18 +1,30 @@
 // BB's built-in navigation renders New thread in the rail header or the top list.
-// The label of the rail's button ends with the shortcut when the command has one.
 // Don't redirect the compose route itself: handoffs and explicit environments use it too.
-const NEW_THREAD_SELECTOR = [
-  '[data-sidebar-navigation-item="__bb__/new-thread"] button',
-  '[data-sidebar-header-slot] button[aria-label="New thread"]',
-  '[data-sidebar-header-slot] button[aria-label^="New thread ("]',
-].join(", ");
+const TOP_LIST_ITEM_SELECTOR = '[data-sidebar-navigation-item="__bb__/new-thread"]';
+const RAIL_HEADER_SELECTOR = "[data-sidebar-header-slot]";
 
 const SECTION_NEW_THREAD_BUTTON_SELECTOR = 'button[aria-label^="New thread in "]';
 
 export interface ElementLike {
   disabled?: boolean;
+  textContent?: string | null;
   getAttribute(name: string): string | null;
   closest<T extends ElementLike = ElementLike>(selector: string): T | null;
+}
+
+/**
+ * BB's main New thread button, if the click landed on it. The rail's button has
+ * an `aria-label` only while BB's own command has a shortcut, and the label ends
+ * with that shortcut; without one, the text is all there is to go by. The top
+ * list keeps an options menu next to its button, which stays with BB.
+ */
+export function mainNewThreadButton(target: ElementLike): ElementLike | null {
+  const button = target.closest("button");
+  if (!button || button.disabled || button.getAttribute("aria-haspopup")) return null;
+  if (button.closest(TOP_LIST_ITEM_SELECTOR)) return button;
+  if (!button.closest(RAIL_HEADER_SELECTOR)) return null;
+  const label = button.getAttribute("aria-label") ?? button.textContent ?? "";
+  return /^New thread(?: \(|$)/.test(label.trim()) ? button : null;
 }
 
 export function sectionIdForNewThreadButton(target: ElementLike): string | null {
@@ -57,8 +69,7 @@ export function bindNewThread(
       return;
     }
     if (!openActive) return;
-    const button = event.target.closest<HTMLButtonElement>(NEW_THREAD_SELECTOR);
-    if (button && !button.disabled) {
+    if (mainNewThreadButton(event.target)) {
       stop(event);
       openActive();
     }
