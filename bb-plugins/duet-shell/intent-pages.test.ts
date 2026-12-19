@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
-import { createIntentPages, intentSubPath, webAddress } from "./intent-pages.ts";
+import { createIntentPages, intentSubPath, nextThread, webAddress } from "./intent-pages.ts";
 
 const sun = { id: "Sun notes.yml", fileName: "Sun notes.yml", name: "Sun", sectionId: "s", path: "@Studio", emoji: "", color: null };
 const moon = { ...sun, id: "Moon.yml", sectionId: "m", path: "@Research" };
@@ -43,6 +43,17 @@ test("children inherit placement only from an available parent chain", () => {
   deepStrictEqual(pages.restore(sun, [thread, child]), { kind: "thread", id: child.id });
   equal(pages.restore(sun, [child]), undefined);
   equal(pages.restore(sun, [child, { ...thread, sectionId: null, parentThreadId: child.id }]), undefined);
+});
+
+test("the tab's latest visible top-level thread takes the place of an archived one", () => {
+  const row = (id: string, latestAttentionAt: number, change = {}) => ({ ...thread, id, latestAttentionAt, ...change });
+  const threads = [
+    row("old", 1), row("latest", 5), row("archived", 9, { isArchived: true }),
+    row("hidden", 9, { isHidden: true }), row("child", 9, { parentThreadId: "old" }),
+    row("other tab", 9, { sectionId: "m" }), row("no section", 9, { sectionId: null }),
+  ];
+  equal(nextThread(threads, "s"), "latest");
+  equal(nextThread(threads, "empty"), undefined);
 });
 
 test("a file cannot follow the reused name of a changed root or section", () => {

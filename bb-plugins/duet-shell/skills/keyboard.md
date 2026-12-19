@@ -32,3 +32,18 @@ Replace 1 with the desired position. Skip the pane command for 9. These are
 platform-wide settings, not per-window settings. They persist if the plugin
 is disabled. To restore a default, use
 `bb settings keyboard reset <command> --platform mac`.
+
+## New thread
+
+**New thread in this Intent Tab** opens the launch page of the tab on screen.
+BB's own New thread command has the same default, Command+N on macOS and
+Control+N elsewhere, so the shortcut has to be handed over once:
+
+```sh
+bb settings keyboard set thread.new disabled --platform mac
+bb settings keyboard set plugin:duet-shell/new-thread Meta+n --platform mac
+```
+
+This also clears BB's second shortcut for its own page, Command+Shift+O. When
+no tab is on screen, for example while Duet is offline, the command opens
+BB's page. In a focused Web Pages site the shortcut does nothing.

@@ -2,19 +2,19 @@ import { basename, isAbsolute, resolve } from "node:path";
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { AgentTarget } from "./agent-environment.ts";
 import { modelCatalog, ModelCheckError, type CatalogModel } from "./model-catalog.ts";
-import { focusTicket as ticket, intentForTicket, threadDestination, type IntentTab } from "./intent-sections.ts";
+import {
+  focusTicket as ticket,
+  intentForTicket,
+  threadDestination,
+  ticketForSection,
+  type IntentTab,
+} from "./intent-sections.ts";
+import { loadThreadSection } from "./thread-section.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
 type Input = NonNullable<Spawn["input"]>;
-
-export function tabInstructions(value: unknown): string {
-  const tab = ticket(value);
-  if (tab) return `Your Intent Tab is ${tab}.`;
-  return value === undefined
-    ? "At the start of this session, Duet Shell had no Intent Tab on record for this thread."
-    : "At the start of this session, Duet Shell found invalid Intent Tab metadata for this thread.";
-}
+type CallerThread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
 
 function invalid(message: string): never {
   throw new PluginCliError(message, { code: "invalid_value" });
@@ -24,25 +24,30 @@ function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// The caller's saved focus is the only implicit address, even across windows.
-async function resolveTab(
-  sdk: Sdk, explicit: string | undefined, threadId: string | undefined, child: boolean, signal?: AbortSignal,
-) {
-  if (explicit !== undefined) {
-    const tab = ticket(explicit);
-    if (!tab) invalid(`Invalid --tab "${explicit}". Use a focus ticket such as ABCX01.`);
-    return tab;
-  }
+// The caller's BB section (walking parentThreadId and side-chat / unsectioned
+// fork lineage via the shared derivation policy) is the single source of truth
+// for its Intent Tab.
+async function resolveCallerTab(
+  sdk: Sdk,
+  intents: readonly IntentTab[],
+  threadId: string | undefined,
+  child: boolean,
+  signal?: AbortSignal,
+  loadedCaller?: CallerThread,
+): Promise<{ tab: string; caller: CallerThread }> {
   if (!threadId) invalid("Outside a BB thread, specify --tab and --agent.");
-  const metadata = await sdk.threads.getPluginMetadata({ threadId, signal });
-  const tab = ticket(metadata.tab);
-  if (!tab) throw new PluginCliError("The calling thread has no valid saved Intent Tab.", {
-    code: "missing_intent",
-    hint: child
-      ? "Report this to the user. A child needs a parent with a saved tab. Do not substitute an independent thread."
-      : "Specify the intended focus ticket with --tab.",
-  });
-  return tab;
+  const first = loadedCaller ?? (await sdk.threads.get({ threadId, signal }));
+  const sectionId = await loadThreadSection(sdk.threads, first, signal);
+  const tab = ticketForSection(intents, sectionId);
+  if (!tab) {
+    throw new PluginCliError("The calling thread does not belong to a Duet Intent Tab.", {
+      code: "missing_intent",
+      hint: child
+        ? "Report this to the user. A child needs a parent in an Intent Tab. Do not substitute an independent thread."
+        : "Specify the intended focus ticket with --tab.",
+    });
+  }
+  return { tab, caller: first };
 }
 
 export type LaunchContext = {
@@ -230,13 +235,15 @@ export function createDuetCli(
             invalid("--parent-notifications requires --child.");
           if (o["prompt-file"] === "-")
             invalid('Use --prompt "$(cat)" for multiline stdin or pass a file path.');
+          let explicitTab: string | undefined;
+          if (o.tab !== undefined) {
+            explicitTab = ticket(o.tab);
+            if (!explicitTab) invalid(`Invalid --tab "${o.tab}". Use a focus ticket such as ABCX01.`);
+          }
           const sendAt = dispatchTime(o["send-at"]);
           const options = sessionOptions(o.option);
-          const tab = await resolveTab(sdk, o.tab, threadId, o.child, signal);
           const context = await refresh();
-          const intent = checkIntent(() => intentForTicket(context.intents, tab));
-          const execution = await catalog.resolve(o.model, o.effort, signal);
-          let caller: ReturnType<Sdk["threads"]["get"]> | undefined;
+          let caller: Promise<CallerThread> | undefined;
           function currentThread() {
             if (!threadId)
               invalid(
@@ -244,6 +251,22 @@ export function createDuetCli(
               );
             return (caller ??= sdk.threads.get({ threadId, signal }));
           }
+          let tab: string;
+          if (explicitTab !== undefined) {
+            tab = explicitTab;
+          } else {
+            const resolved = await resolveCallerTab(
+              sdk,
+              context.intents,
+              threadId,
+              o.child,
+              signal,
+              await currentThread(),
+            );
+            tab = resolved.tab;
+          }
+          const intent = checkIntent(() => intentForTicket(context.intents, tab));
+          const execution = await catalog.resolve(o.model, o.effort, signal);
           // A plugin command runs on the BB server, not necessarily on the caller's host.
           let callerHost: string | undefined;
           async function callingMachine() {
@@ -331,7 +354,10 @@ export function createDuetCli(
           if (context.intentsDir !== latest.intentsDir)
             invalid("Intent directory changed. Check the destination before retrying.");
           const destination = checkIntent(() => threadDestination(latest.intents, tab, intent.id));
-          if (!o.tab && (await resolveTab(sdk, undefined, threadId, o.child, signal)) !== tab)
+          if (
+            !o.tab &&
+            (await resolveCallerTab(sdk, latest.intents, threadId, o.child, signal)).tab !== tab
+          )
             invalid("The calling thread's Intent Tab changed. Check the destination before retrying.");
           signal?.throwIfAborted();
           const thread = await sdk.threads.spawn({

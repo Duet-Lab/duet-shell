@@ -1,7 +1,9 @@
 import { AlphaSource } from "./alpha-source";
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, type BbNavigate } from "@get-bb/plugin-sdk/app";
 import { IntentTabsOverlay, visibleIntentTabAt } from "./intent-tabs";
-import { desktopPlatform, intentTabCommands } from "./intent-tab-commands";
+import { activeIntent } from "./active-intent";
+import { desktopPlatform, intentTabCommands, newThreadCommand } from "./intent-tab-commands";
+import { openNewThread } from "./intent-pages";
 import { IntentComposer } from "./intent-composer";
 import { ProjectFilesOverlay } from "./project-files";
 import { UsageGaugesOverlay } from "./usage-gauges";
@@ -16,6 +18,13 @@ export default definePluginApp((app) => {
   for (const command of intentTabCommands(visibleIntentTabAt, desktopPlatform())) {
     app.commands.register(command);
   }
+
+  app.commands.register(newThreadCommand<BbNavigate>((navigate) => {
+    // Without a tab on screen, as when Duet is offline, BB's own page is the way in.
+    const tab = activeIntent();
+    if (tab) openNewThread(navigate, tab);
+    else navigate.toCompose();
+  }));
 
   app.slots.navPanel({
     id: "new-thread",

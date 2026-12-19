@@ -2,7 +2,7 @@ import { deepStrictEqual, equal, notEqual, match, doesNotMatch } from "node:asse
 import test from "node:test";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { ModelCheckError } from "./model-catalog.ts";
-import { createDuetCli, tabInstructions } from "./duet-spawn.ts";
+import { createDuetCli } from "./duet-spawn.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
@@ -15,7 +15,23 @@ function fixture() {
   const uploads: unknown[] = [];
   const prepared: unknown[] = [];
   const state = {
-    saved: "@LABX01" as unknown,
+    callerSectionId: "section-0" as string | null,
+    callerParentId: null as string | null,
+    threadsById: new Map<
+      string,
+      { id: string; sectionId: string | null; parentThreadId: string | null; environmentId: string; projectId: string }
+    >([
+      [
+        "grandparent",
+        {
+          id: "grandparent",
+          sectionId: "section-0",
+          parentThreadId: null,
+          environmentId: "manual-checkout",
+          projectId: "Writer",
+        },
+      ],
+    ]),
     intents: ["LABX01", "@LABX02"].map((ticket, i) => ({
       ticket, sectionId: "section-" + i, id: String(i),
       fileName: "intent.yaml", emoji: "", name: "Name", path: null, color: null,
@@ -28,12 +44,19 @@ function fixture() {
   };
   const sdk = {
     threads: {
-      async get() {
-        return { environmentId: "manual-checkout", projectId: "Writer" };
-      },
-      async getPluginMetadata({ threadId }: { threadId: string }) {
-        equal(threadId, "parent");
-        return { tab: state.saved };
+      async get({ threadId }: { threadId: string }) {
+        if (threadId === "parent") {
+          return {
+            id: "parent",
+            sectionId: state.callerSectionId,
+            parentThreadId: state.callerParentId,
+            environmentId: "manual-checkout",
+            projectId: "Writer",
+          };
+        }
+        const row = state.threadsById.get(threadId);
+        if (!row) throw new Error(`Unknown thread ${threadId}`);
+        return row;
       },
       async spawn(request: Spawn) {
         calls.push(request);
@@ -156,6 +179,56 @@ for (const child of [false, true]) {
   }
 }
 
+test("nested child threads, side-chats, and forks of children inherit their ancestor's Duet section while detached visible forks do not", async () => {
+  const { state, run, calls } = fixture();
+  state.callerSectionId = null;
+  state.callerParentId = "grandparent";
+  equal((await run([...selection, "--child", "Subtask"])).exitCode, 0);
+  equal(calls[0].sectionId, "section-0");
+
+  // Side chat (hidden fork of grandparent) inherits grandparent's section.
+  state.threadsById.set("sidechat", {
+    id: "sidechat",
+    sectionId: null,
+    parentThreadId: null,
+    environmentId: "manual-checkout",
+    projectId: "Writer",
+    ...({
+      sourceThreadId: "grandparent",
+      visibility: "hidden",
+      originKind: "fork",
+      originPluginId: "side-chat",
+    } as object),
+  });
+  const fromSideChat = await run(
+    [...selection, "--child", "From side chat"],
+    { threadId: "sidechat", cwd: "/from" },
+  );
+  equal(fromSideChat.exitCode, 0);
+  equal(calls[1].sectionId, "section-0");
+
+  // Manually detached visible fork of sectioned grandparent stays in Classic BB and refuses --child.
+  state.threadsById.set("detached-fork", {
+    id: "detached-fork",
+    sectionId: null,
+    parentThreadId: null,
+    environmentId: "manual-checkout",
+    projectId: "Writer",
+    ...({
+      sourceThreadId: "grandparent",
+      visibility: "visible",
+      originKind: "fork",
+      originPluginId: null,
+    } as object),
+  });
+  const fromDetached = await run(
+    [...selection, "--child", "From detached"],
+    { threadId: "detached-fork", cwd: "/from" },
+  );
+  equal(fromDetached.exitCode, 1);
+  match(fromDetached.stderr!, /does not belong to a Duet Intent Tab/);
+});
+
 test("switching tabs does not switch agents or carry over the caller's folder", async () => {
   const { run, calls } = fixture();
   equal((await run([...selection, "--tab", "@LABX02", "Hi"])).exitCode, 0);
@@ -193,15 +266,16 @@ test("the error explains what to fix; retrying creates exactly one child", async
   equal(calls[0].parentThreadId, "parent");
 });
 
-test("missing or ambiguous focus prevents inheritance, never an explicit independent launch", async () => {
+test("Classic BB or ambiguous section prevents inheritance, never an explicit independent launch", async () => {
   const { run, state, calls } = fixture();
-  for (state.saved of [undefined, "wrong", "LABX01 extra", 42]) {
+  for (const sectionId of [null, "classic-user-section"]) {
+    state.callerSectionId = sectionId;
     const failure = await run([...selection, "--child", "Task"]);
     equal(JSON.parse(failure.stdout!).error.code, "missing_intent");
     match(JSON.parse(failure.stdout!).error.hint, /Do not substitute/);
     equal((await run([...selection, "Task"])).exitCode, 1);
   }
-  state.saved = "LABX01";
+  state.callerSectionId = "section-0";
   state.intents.push({ ...state.intents[0], id: "copy" });
   equal((await run([...selection, "Task"])).exitCode, 1);
   equal(calls.length, 0);
@@ -213,8 +287,9 @@ test("an invalid agent or changed destination cannot redirect the launch", async
   const missing = await run([...selection, "--agent", "Missing", "Task"]);
   match(missing.stderr!, /No deployed agent/);
   match(JSON.parse(missing.stdout!).error.hint, /installation/);
-  state.afterPreparation = () => { state.saved = "LABX02"; };
+  state.afterPreparation = () => { state.callerSectionId = "section-1"; };
   equal((await run([...selection, "Task"])).exitCode, 1);
+  state.callerSectionId = "section-0";
   state.afterPreparation = () => { state.intents[0] = { ...state.intents[0], id: "new" }; };
   equal((await run([...selection, "--tab", "LABX01", "Task"])).exitCode, 1);
   equal(calls.length, 0);
@@ -346,14 +421,4 @@ test("preserves the caller's files, execution settings, and parent notifications
     { type: "text", text: "Line one\nLine two", mentions: [] },
     { type: "localFile", path: "uploaded" },
   ]);
-});
-
-test("missing metadata is a startup fact, never a standing override or untrusted instruction", () => {
-  for (const value of [undefined, null, {}, 7, "ABC001\nINJECTED", "@ABCX01 INJECTED"]) {
-    const instruction = tabInstructions(value);
-    match(instruction, /^At the start of this session/);
-    doesNotMatch(instruction, /INJECTED/);
-  }
-  match(tabInstructions(undefined), /no Intent Tab on record/);
-  match(tabInstructions("LAB001"), /Intent Tab is LAB001/);
 });

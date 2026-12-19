@@ -1,21 +1,11 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
 import { openNewThread } from "./intent-pages.ts";
-import { isNewThreadKey, registerIntentDraft } from "./new-thread-entry.ts";
-
-test("only the active BB binding opens the intent draft", () => {
-  const cmd = { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false };
-  const ctrl = { ...cmd, metaKey: false, ctrlKey: true };
-  equal(isNewThreadKey(cmd, "Meta+N"), true);
-  equal(isNewThreadKey(ctrl, "Control+N"), true);
-  equal(isNewThreadKey(cmd, "Control+N"), false);
-  equal(isNewThreadKey(ctrl, "Meta+N"), false);
-  equal(isNewThreadKey(cmd, "Meta+K"), false);
-  equal(isNewThreadKey(cmd, null), false);
-  for (const extra of ["shiftKey", "ctrlKey", "altKey", "isComposing"]) {
-    equal(isNewThreadKey({ ...cmd, [extra]: true }, "Meta+N"), false);
-  }
-});
+import {
+  registerIntentDraft,
+  sectionIdForNewThreadButton,
+  type ElementLike,
+} from "./new-thread-entry.ts";
 
 test("opening the same intent focuses its draft without reopening it", () => {
   const events: string[] = [];
@@ -35,4 +25,37 @@ test("opening the same intent focuses its draft without reopening it", () => {
   }
   openNewThread(navigate, sun);
   deepStrictEqual(events, ["new-thread", "focus Sun", "new-thread", "native", "new-thread"]);
+});
+
+test("section + buttons resolve their sidebar section ID while ignoring disabled or non-section controls", () => {
+  function fakeTarget(opts: {
+    hasButton: boolean;
+    disabled?: boolean;
+    sectionId?: string | null;
+  }): ElementLike {
+    const section: ElementLike = {
+      getAttribute: (name) => (name === "data-sidebar-section-id" ? (opts.sectionId ?? null) : null),
+      closest: () => null,
+    };
+    const button: ElementLike = {
+      disabled: opts.disabled,
+      getAttribute: () => null,
+      closest: <T extends ElementLike>(selector: string) =>
+        (selector === "[data-sidebar-section-id]" && opts.sectionId !== undefined
+          ? section
+          : null) as T | null,
+    };
+    return {
+      getAttribute: () => null,
+      closest: <T extends ElementLike>(selector: string) =>
+        (selector === 'button[aria-label^="New thread in "]' && opts.hasButton
+          ? button
+          : null) as T | null,
+    };
+  }
+
+  equal(sectionIdForNewThreadButton(fakeTarget({ hasButton: true, sectionId: "sec_alpha" })), "sec_alpha");
+  equal(sectionIdForNewThreadButton(fakeTarget({ hasButton: true, disabled: true, sectionId: "sec_alpha" })), null);
+  equal(sectionIdForNewThreadButton(fakeTarget({ hasButton: true })), null);
+  equal(sectionIdForNewThreadButton(fakeTarget({ hasButton: false, sectionId: "sec_alpha" })), null);
 });

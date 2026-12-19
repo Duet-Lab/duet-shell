@@ -8,17 +8,6 @@ import { focusTicket } from "./intent-sections.ts";
 type Sdk = BbPluginApi["sdk"];
 export type AgentTarget = { projectId: string; environmentId: string };
 
-// BB's core tells every agent to call this tool when its work moves to another
-// repository, and a plugin can't remove that text. It comes first, so name the
-// tool and the cases it covers.
-export const environmentInstructions = [
-  "The folder this thread starts in is your own: your instructions, skills, and settings are loaded from it.",
-  "Never leave it, and never call `update_environment_directory`, even though another instruction tells you to call it when you create a worktree or work in a different repository. That instruction does not apply here.",
-  "A thread that moves loses its instructions and its intent, and every thread continued from it starts without them.",
-  "This doesn't limit where you work: you can read and change files in any folder or repository, and one task can span several.",
-  "Use plain `git` in the shell. Duet does not use BB's Git integration or its Changes view, so this thread's folder never needs to match the repository you are working in.",
-].join(" ");
-
 // The pilot uses the tab's unique ticket until tabs have independent IDs.
 // The empty folder is how Duet knows the agent is used in this intent: its
 // deploy fills the folder and keeps it up to date.
@@ -26,6 +15,7 @@ export async function prepareDirectory(root: string, tab: string, agent: Agent) 
   if (!tab || focusTicket(tab) !== tab || !/^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u.test(agent.name)) {
     throw new Error("Invalid agent or focus ticket.");
   }
+  await mkdir(root, { recursive: true });
   let path = await realpath(root);
   for (const part of ["int_" + tab, agent.name]) {
     path = join(path, part);

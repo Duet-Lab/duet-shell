@@ -1,7 +1,7 @@
 import { agentProjects, agentWorkspace, deployAgent, listAgents } from "./agent-target";
-import { agentEnvironments, environmentInstructions, type AgentTarget } from "./agent-environment";
+import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
-import { createDuetCli, tabInstructions } from "./duet-spawn";
+import { createDuetCli } from "./duet-spawn";
 import { locate, parseAlphaAddress, type Location } from "./alpha-links";
 import { watch } from "node:fs";
 import { mkdir, readdir, readFile, stat, realpath } from "node:fs/promises";
@@ -22,10 +22,11 @@ import {
 import {
   bindIntentSections,
   createIntentSelection,
+  parseIntentYaml,
   threadDestination,
-  type IntentDefinition,
   type IntentTab,
 } from "./intent-sections";
+import { threadTickets } from "./thread-ticket";
 import { createIntentRootResolver, resolveProjectEntry } from "./intent-paths";
 
 export const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
@@ -33,6 +34,8 @@ export const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 const IGNORED_NAMES = new Set([".DS_Store"]);
 const WATCH_POLL_INTERVAL_MS = 2_000;
 const WATCH_DEBOUNCE_MS = 150;
+const OPEN_FILE_WATCH_TTL_MS = 10 * 60_000;
+const MAX_OPEN_WATCHED_FILES = 32;
 
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
@@ -47,14 +50,6 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
 };
-
-const SAFE_CSS_COLOR_RE =
-  /^(?:#[0-9a-fA-F]{3,8}|(?:rgb|hsl|oklch)a?\([0-9a-zA-Z.,%\s/-]+\)|[a-zA-Z]+)$/;
-
-export interface ProjectFile {
-  name: string;
-  kind: "directory" | "file";
-}
 
 export interface WorkspaceEntry {
   name: string;
@@ -104,45 +99,81 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type ProjectFileRequest = { path: string; intentId?: string };
+type ProjectFileRequest = { path: string; intentId: string };
 
 function isProjectFileRequest(value: unknown): value is ProjectFileRequest {
-  return isObjectRecord(value) && typeof value.path === "string" &&
-    (value.intentId === undefined ||
-      (typeof value.intentId === "string" && value.intentId.length > 0));
+  return (
+    isObjectRecord(value) &&
+    typeof value.path === "string" &&
+    typeof value.intentId === "string" &&
+    value.intentId.length > 0
+  );
 }
 
 export const rpcContract = defineRpcContract({
   listAgents: {
-    input: schema<null>(v => v === null, "Expected null"),
-    output: schema<{ name: string; icon: string }[]>(v => Array.isArray(v) &&
-      v.every(a => isObjectRecord(a) && typeof a.name === "string" && typeof a.icon === "string"),
-      "Expected Duet agents"),
+    input: schema<null>((v) => v === null, "Expected null"),
+    output: schema<{ name: string; icon: string }[]>(
+      (v) =>
+        Array.isArray(v) &&
+        v.every(
+          (a) =>
+            isObjectRecord(a) &&
+            typeof a.name === "string" &&
+            typeof a.icon === "string",
+        ),
+      "Expected Duet agents",
+    ),
   },
   prepareAgent: {
-    input: schema<{ name: string; tab: string; intentId: string }>(v => isObjectRecord(v) &&
-      typeof v.name === "string" && typeof v.tab === "string" && typeof v.intentId === "string",
-      "Expected agent, ticket and Intent Tab"),
-    output: schema<AgentTarget>(v => isObjectRecord(v) &&
-      typeof v.projectId === "string" && typeof v.environmentId === "string", "Expected agent target"),
+    input: schema<{
+      name: string;
+      tab: string;
+      intentId: string;
+      providerId?: string;
+    }>(
+      (v) =>
+        isObjectRecord(v) &&
+        typeof v.name === "string" &&
+        typeof v.tab === "string" &&
+        typeof v.intentId === "string" &&
+        (v.providerId === undefined || typeof v.providerId === "string"),
+      "Expected agent, ticket and Intent Tab",
+    ),
+    output: schema<AgentTarget>(
+      (v) =>
+        isObjectRecord(v) &&
+        typeof v.projectId === "string" &&
+        typeof v.environmentId === "string",
+      "Expected agent target",
+    ),
   },
   alphaTarget: {
-    input: schema<{ intentId: string; address: string }>(v => isObjectRecord(v) &&
-      typeof v.intentId === "string" && !!v.intentId && typeof v.address === "string", "Expected intent and address"),
-    output: schema<{ target: { kind: "host"; hostId: string; path: string }; location: Location | null }>(
-      v => isObjectRecord(v) && isObjectRecord(v.target) && v.target.kind === "host" && typeof v.target.hostId === "string" && typeof v.target.path === "string", "Expected file target"),
-  },
-  listRootFiles: {
-    input: schema<null>((value) => value === null, "Expected null"),
-    output: schema<{ files: ProjectFile[] }>(
-      (value) => isObjectRecord(value) && Array.isArray(value.files),
-      "Expected a list of files",
+    input: schema<{ intentId: string; address: string }>(
+      (v) =>
+        isObjectRecord(v) &&
+        typeof v.intentId === "string" &&
+        !!v.intentId &&
+        typeof v.address === "string",
+      "Expected intent and address",
+    ),
+    output: schema<{
+      target: { kind: "host"; hostId: string; path: string };
+      location: Location | null;
+    }>(
+      (v) =>
+        isObjectRecord(v) &&
+        isObjectRecord(v.target) &&
+        v.target.kind === "host" &&
+        typeof v.target.hostId === "string" &&
+        typeof v.target.path === "string",
+      "Expected file target",
     ),
   },
   listDirectory: {
     input: schema<ProjectFileRequest>(
       isProjectFileRequest,
-      "Expected { path: string, intentId?: string }",
+      "Expected { path: string, intentId: non-empty string }",
     ),
     output: schema<{ entries: WorkspaceEntry[] }>(
       (value) => isObjectRecord(value) && Array.isArray(value.entries),
@@ -152,7 +183,7 @@ export const rpcContract = defineRpcContract({
   readWorkspaceFile: {
     input: schema<ProjectFileRequest>(
       (value) => isProjectFileRequest(value) && value.path.length > 0,
-      "Expected { path: non-empty string, intentId?: string }",
+      "Expected { path: non-empty string, intentId: non-empty string }",
     ),
     output: schema<WorkspaceFileResult>(
       (value) =>
@@ -166,91 +197,87 @@ export const rpcContract = defineRpcContract({
   },
   listIntents: {
     input: schema<null>((value) => value === null, "Expected null"),
-    output: schema<{ intents: IntentTab[]; duetStatus: DuetStatusWire }>(
+    output: schema<{
+      intents: IntentTab[];
+      duetStatus: DuetStatusWire;
+      conflicts: string[];
+    }>(
       (value) =>
         isObjectRecord(value) &&
         Array.isArray(value.intents) &&
         isObjectRecord(value.duetStatus) &&
-        typeof value.duetStatus.state === "string",
-      "Expected a list of intents and Duet status",
+        typeof value.duetStatus.state === "string" &&
+        Array.isArray(value.conflicts) &&
+        value.conflicts.every((c) => typeof c === "string"),
+      "Expected a list of intents, Duet status, and conflicts",
     ),
   },
-  selectIntent: {
-    input: schema<{ intentId: string | null }>(
+  watchIntent: {
+    input: schema<{ clientId: string; intentId: string | null }>(
       (value) =>
         isObjectRecord(value) &&
+        typeof value.clientId === "string" &&
+        value.clientId.length > 0 &&
         (value.intentId === null ||
           (typeof value.intentId === "string" && value.intentId.length > 0)),
-      "Expected { intentId: non-empty string or null }",
+      "Expected { clientId: non-empty string, intentId: non-empty string or null }",
     ),
     output: schema<null>((value) => value === null, "Expected null"),
   },
 });
 
-function parseYamlScalar(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.length >= 2) {
-    const first = trimmed[0];
-    const last = trimmed[trimmed.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return trimmed.slice(1, -1);
-    }
-  }
-  const commentIndex = trimmed.indexOf(" #");
-  return (commentIndex === -1 ? trimmed : trimmed.slice(0, commentIndex)).trim();
+function isYamlEntryName(name: string): boolean {
+  return !name.startsWith(".") && /\.(?:ya?ml)$/i.test(name);
 }
 
-function parseSimpleYaml(source: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  for (const line of source.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
-    const colon = trimmed.indexOf(":");
-    if (colon <= 0) continue;
-    const key = trimmed.slice(0, colon).trim();
-    const value = parseYamlScalar(trimmed.slice(colon + 1));
-    if (key.length > 0) result[key] = value;
-  }
-  return result;
+interface ReadIntentsResult {
+  definitions: IntentTab[];
+  parseErrors: string[];
 }
 
-async function readIntents(intentsDir: string): Promise<IntentDefinition[]> {
+async function readIntents(
+  intentsDir: string,
+  options: {
+    previousValidById?: ReadonlyMap<string, IntentTab>;
+    onError?: (message: string) => void;
+  } = {},
+): Promise<ReadIntentsResult> {
   let entries;
   try {
     entries = await readdir(intentsDir, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { definitions: [], parseErrors: [] };
+    }
     throw error;
   }
 
   const yamlFiles = entries
-    .filter((entry) => entry.isFile() && /\.(?:ya?ml)$/i.test(entry.name))
+    .filter((entry) => entry.isFile() && isYamlEntryName(entry.name))
     .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
 
-  const intents = await Promise.all(
-    yamlFiles.map(async (fileName): Promise<IntentDefinition> => {
-      const content = await readFile(join(intentsDir, fileName), "utf8");
-      const fields = parseSimpleYaml(content);
-      const rawColor = fields.color ?? "";
-      return {
-        id: fileName,
-        fileName,
-        // BB rejects the entire RPC response if a property is undefined.
-        ...(fields.bbProjectId ? { bbProjectId: fields.bbProjectId } : {}),
-        ...(fields.ticket ? { ticket: fields.ticket } : {}),
-        emoji: fields.emoji ?? "",
-        name:
-          fields.name?.trim() ||
-          fileName.replace(/\.(?:ya?ml)$/i, "") ||
-          fileName,
-        color: SAFE_CSS_COLOR_RE.test(rawColor) ? rawColor : null,
-        path: fields.path || null,
-      };
+  const parseErrors: string[] = [];
+  const parsed = await Promise.all(
+    yamlFiles.map(async (fileName): Promise<IntentTab | null> => {
+      try {
+        const content = await readFile(join(intentsDir, fileName), "utf8");
+        return parseIntentYaml(fileName, content);
+      } catch (error) {
+        const fallback = options.previousValidById?.get(fileName);
+        const detail = error instanceof Error ? error.message : String(error);
+        const msg = `Invalid Intent Tab YAML ${fileName}: ${detail}${fallback ? " (keeping last valid binding)" : ""}`;
+        options.onError?.(msg);
+        if (!fallback) parseErrors.push(msg);
+        return fallback ?? null;
+      }
     }),
   );
 
-  return intents;
+  return {
+    definitions: parsed.filter((item): item is IntentTab => item !== null),
+    parseErrors,
+  };
 }
 
 async function listDirectory(
@@ -431,6 +458,31 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
+  let primaryHostId: string | undefined;
+  const refreshPrimaryHostId = async (signal?: AbortSignal) => {
+    try {
+      const config = await bb.sdk.system.config({ signal });
+      primaryHostId = config.primaryHostId ?? undefined;
+    } catch {
+      // Keep previous primaryHostId only on transient transport failure.
+    }
+  };
+
+  const recentOpenFiles = new Map<string, number>();
+  const trackOpenFile = (absolutePath: string) => {
+    const now = Date.now();
+    for (const [filePath, seenAt] of recentOpenFiles) {
+      if (now - seenAt > OPEN_FILE_WATCH_TTL_MS) recentOpenFiles.delete(filePath);
+    }
+    recentOpenFiles.delete(absolutePath);
+    recentOpenFiles.set(absolutePath, now);
+    while (recentOpenFiles.size > MAX_OPEN_WATCHED_FILES) {
+      const oldest = recentOpenFiles.keys().next().value;
+      if (oldest === undefined) break;
+      recentOpenFiles.delete(oldest);
+    }
+  };
+
   const selection = createIntentSelection();
   const resolveIntentRoot = createIntentRootResolver(
     () => (availability.state === "ready" ? availability.intentsDir : "/"),
@@ -439,6 +491,10 @@ export default async function plugin(bb: BbPluginApi) {
         ? availability.mcpUrl
         : "http://127.0.0.1:19680/mcp",
   );
+
+  // A tab whose YAML is being edited keeps its last valid definition.
+  const lastValidDefinitions = new Map<string, IntentTab>();
+
   const requireDuetReady = () => {
     if (availability.state !== "ready") {
       throw new experimental_PluginRpcRefusal({
@@ -447,33 +503,58 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
   };
-  const getProjectRoot = async (intentId?: string) => {
+  const getProjectRoot = async (intentId: string | undefined) => {
     requireDuetReady();
+    if (!intentId) {
+      throw new experimental_PluginRpcRefusal({
+        code: "not_found",
+        message: "Expected an intentId",
+      });
+    }
     const intent = selection.get(intentId);
-    if (intentId !== undefined && !intent) {
+    if (!intent) {
       throw new experimental_PluginRpcRefusal({
         code: "not_found",
         message: "Intent does not exist",
       });
     }
-    return intent?.path ? resolveIntentRoot(intent.path) : null;
+    return intent.path ? resolveIntentRoot(intent.path) : null;
   };
 
   let refresh:
-    | Promise<{ intents: IntentTab[]; duetStatus: DuetStatusWire }>
+    | Promise<{
+        intents: IntentTab[];
+        duetStatus: DuetStatusWire;
+        conflicts: string[];
+      }>
     | undefined;
   const refreshIntents = () =>
     (refresh ??= (async () => {
       availability = await probeDuetAvailability({ intentsDirOverride });
       const duetStatus = toDuetStatusWire(availability);
-      if (availability.state !== "ready") {
+      if (availability.state === "not-installed") {
+        lastValidDefinitions.clear();
         selection.refresh([]);
-        return { intents: [], duetStatus };
+        return { intents: [], duetStatus, conflicts: [] };
+      }
+      if (availability.state === "backend-offline") {
+        selection.refresh([]);
+        return { intents: [], duetStatus, conflicts: [] };
       }
       await mkdir(availability.intentsDir, { recursive: true });
-      const intents = await readIntents(availability.intentsDir);
-      const tabs = await bindIntentSections(intents, bb.sdk.threadSections);
-      return { intents: selection.refresh(tabs), duetStatus };
+      const { definitions, parseErrors } = await readIntents(availability.intentsDir, {
+        previousValidById: lastValidDefinitions,
+        onError: (msg) => bb.log.warn(msg),
+      });
+      const { tabs, conflicts } = await bindIntentSections(definitions, bb.sdk.threadSections);
+      for (const conflict of conflicts) bb.log.warn(conflict);
+      lastValidDefinitions.clear();
+      for (const tab of tabs) lastValidDefinitions.set(tab.id, tab);
+      return {
+        intents: selection.refresh(tabs),
+        duetStatus,
+        conflicts: [...parseErrors, ...conflicts],
+      };
     })().finally(() => {
       refresh = undefined;
     }));
@@ -484,42 +565,45 @@ export default async function plugin(bb: BbPluginApi) {
     return deployAgent(availability.backendUrl, agent, tab);
   });
   const trust = codexTrust(bb.log);
-  bb.cli.register(createDuetCli(bb.sdk, async () => {
-    const { intents } = await refreshIntents();
-    if (availability.state !== "ready")
-      throw new PluginCliError(availability.message, { code: "duet_unavailable" });
-    const { intentsDir, backendUrl } = availability;
-    return {
-      intents,
-      intentsDir,
-      async prepareAgent(name, tab, providerId, expectedProjectId) {
-        const agent = await agentWorkspace(backendUrl, name);
-        const { directory, projectId, environmentId } = await prepare(intentsDir, tab, agent, expectedProjectId);
-        if (providerId === "codex") {
-          await trust(directory, "required").catch((error: Error) => {
-            throw new PluginCliError(error.message, {
-              code: "codex_trust_required",
-              hint: "No thread was started. Report the problem to the user. Do not edit Codex configuration manually.",
+
+  bb.cli.register(
+    createDuetCli(bb.sdk, async () => {
+      const { intents } = await refreshIntents();
+      if (availability.state !== "ready")
+        throw new PluginCliError(availability.message, {
+          code: "duet_unavailable",
+        });
+      const { intentsDir, deployRoot, backendUrl } = availability;
+      return {
+        intents,
+        intentsDir,
+        async prepareAgent(name, tab, providerId, expectedProjectId) {
+          const agent = await agentWorkspace(backendUrl, name);
+          const { directory, projectId, environmentId } = await prepare(
+            deployRoot,
+            tab,
+            agent,
+            expectedProjectId,
+          );
+          if (providerId === "codex") {
+            await trust(directory, "required").catch((error: Error) => {
+              throw new PluginCliError(error.message, {
+                code: "codex_trust_required",
+                hint: "No thread was started. Report the problem to the user. Do not edit Codex configuration manually.",
+              });
             });
-          });
-        }
-        return { projectId, environmentId };
-      },
-    };
-  }));
+          }
+          return { projectId, environmentId };
+        },
+      };
+    }),
+  );
 
-  bb.agents.configure(({ pluginMetadata }) => ({
-    tools: [],
-    skills: [],
-    instructions: `${tabInstructions(pluginMetadata.tab)}\n\n${environmentInstructions}`,
-  }));
-
-  bb.events.on("thread.created", async ({ thread }) => {
-    if (availability.state !== "ready") return;
-    const sectionId = selection.sectionForNewThread(thread);
-    if (sectionId !== null) {
-      await bb.sdk.threads.update({ threadId: thread.id, sectionId });
-    }
+  const tickets = threadTickets(bb.sdk.threads, () => selection.list());
+  const warnTicket = (error: unknown) =>
+    bb.log.warn(`Could not record a thread's ticket: ${error instanceof Error ? error.message : String(error)}`);
+  bb.events.on("thread.created", ({ thread }) => {
+    void tickets.record(thread).catch(warnTicket);
   });
 
   bb.rpc.register(rpcContract, {
@@ -527,19 +611,28 @@ export default async function plugin(bb: BbPluginApi) {
       if (availability.state !== "ready") throw new Error(availability.message);
       return listAgents(availability.backendUrl);
     },
-    async prepareAgent({ name, tab, intentId }) {
+    async prepareAgent({ name, tab, intentId, providerId }) {
       const { intents } = await refreshIntents();
       if (availability.state !== "ready") throw new Error(availability.message);
       try {
         threadDestination(intents, tab, intentId);
-        const { intentsDir, backendUrl } = availability;
+        const { deployRoot, backendUrl } = availability;
         const agent = await agentWorkspace(backendUrl, name);
-        const { directory, projectId, environmentId } = await prepare(intentsDir, tab, agent);
-        await trust(directory, "best-effort");
+        const { directory, projectId, environmentId } = await prepare(
+          deployRoot,
+          tab,
+          agent,
+        );
+        if (providerId === "codex") {
+          await trust(directory, "required");
+        } else if (providerId === undefined) {
+          await trust(directory, "best-effort");
+        }
         return { projectId, environmentId };
       } catch (error) {
         throw new experimental_PluginRpcRefusal({
-          code: "conflict", message: error instanceof Error ? error.message : String(error),
+          code: "conflict",
+          message: error instanceof Error ? error.message : String(error),
         });
       }
     },
@@ -548,23 +641,35 @@ export default async function plugin(bb: BbPluginApi) {
       const tab = selection.get(intentId);
       const link = parseAlphaAddress(address);
       if (!link || !tab?.path || link.root !== tab.path || !tab.bbProjectId)
-        throw new Error("The address is outside this intent's Project Files root.");
+        throw new Error(
+          "The address is outside this intent's Project Files root.",
+        );
+      await refreshPrimaryHostId();
       const root = await resolveIntentRoot(tab.path);
       const { absolutePath, info } = await resolveProjectEntry(root, link.path);
-      if (!info.isFile()) throw new Error("The address does not point to a file.");
+      if (!info.isFile())
+        throw new Error("The address does not point to a file.");
       const project = await bb.sdk.projects.get({ projectId: tab.bbProjectId });
-      const checkout = project.sources.find(s => s.isDefault);
-      if (!checkout || await realpath(checkout.path) !== await realpath(root))
+      const checkout = project.sources.find((s) => s.isDefault);
+      if (
+        !checkout ||
+        !primaryHostId ||
+        checkout.hostId !== primaryHostId ||
+        (await realpath(checkout.path)) !== (await realpath(root))
+      )
         throw new Error("The BB project root does not match Project Files.");
-      if (link.selector && info.size > MAX_TEXT_FILE_BYTES) throw new Error("The file is too large to jump to a location in it.");
-      return { target: { kind: "host" as const, hostId: checkout.hostId, path: absolutePath },
-        location: link.selector ? locate(link.selector, await readFile(absolutePath,"utf8")) : null };
-    },
-    async listRootFiles() {
-      if (availability.state !== "ready") return { files: [] };
-      const root = await getProjectRoot();
-      const entries = root === null ? [] : await listDirectory(root, "");
-      return { files: entries.map(({ name, kind }) => ({ name, kind })) };
+      if (link.selector && info.size > MAX_TEXT_FILE_BYTES)
+        throw new Error("The file is too large to jump to a location in it.");
+      return {
+        target: {
+          kind: "host" as const,
+          hostId: checkout.hostId,
+          path: absolutePath,
+        },
+        location: link.selector
+          ? locate(link.selector, await readFile(absolutePath, "utf8"))
+          : null,
+      };
     },
     async listDirectory({ path, intentId }) {
       if (availability.state !== "ready") return { entries: [] };
@@ -579,23 +684,15 @@ export default async function plugin(bb: BbPluginApi) {
           message: "This intent has no Project Files folder.",
         });
       }
+      const { absolutePath } = await resolveProjectEntry(root, path);
+      trackOpenFile(absolutePath);
       return readWorkspaceFile(root, path);
     },
     async listIntents() {
       return refreshIntents();
     },
-    selectIntent({ intentId }) {
-      if (availability.state !== "ready" && intentId === null) {
-        selection.select(null);
-        return null;
-      }
-      requireDuetReady();
-      if (!selection.select(intentId)) {
-        throw new experimental_PluginRpcRefusal({
-          code: "not_found",
-          message: "Intent does not exist",
-        });
-      }
+    watchIntent({ clientId, intentId }) {
+      selection.watch(clientId, intentId);
       return null;
     },
   });
@@ -628,7 +725,8 @@ export default async function plugin(bb: BbPluginApi) {
         headers: {
           "Content-Type": mime,
           "Cache-Control": "no-cache",
-          "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+          "Content-Security-Policy":
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'",
         },
       });
     } catch {
@@ -687,12 +785,24 @@ export default async function plugin(bb: BbPluginApi) {
         }
       };
 
+      const fillTickets = () =>
+        void tickets.fill(signal).then(
+          (count) => { if (count) bb.log.info(`Recorded the ticket on ${count} threads`); },
+          (error) => { if (!signal.aborted) warnTicket(error); },
+        );
+
       // The SDK can make loopback calls only after BB starts listening.
       await refreshIntents();
       if (signal.aborted) return;
       await syncWatcher(availability);
+      fillTickets();
       // Wake already-mounted frontends after initial configuration or a backend reload.
       bb.realtime.publish(WORKSPACE_CHANGED_CHANNEL, { ts: Date.now() });
+
+      let lastIntentsDigest =
+        availability.state === "ready"
+          ? await computeWorkspaceDigest(availability.intentsDir)
+          : "";
 
       const computeDigest = async () => {
         const wasReady = availability.state === "ready";
@@ -703,21 +813,51 @@ export default async function plugin(bb: BbPluginApi) {
           selection.refresh([]);
           return JSON.stringify([next.state, next.message]);
         }
-        if (!wasReady) {
+        const intentsDigest = await computeWorkspaceDigest(next.intentsDir);
+        if (!wasReady || intentsDigest !== lastIntentsDigest) {
+          lastIntentsDigest = intentsDigest;
           await refreshIntents();
+          fillTickets();
         }
-        const [intents, project] = await Promise.all([
-          computeWorkspaceDigest(next.intentsDir),
-          (async () => {
+        const watchedRoots = new Set<string>();
+        for (const tab of selection.watchedTabs()) {
+          if (!tab.path) continue;
+          try {
+            watchedRoots.add(await resolveIntentRoot(tab.path));
+          } catch {
+            // Ignore unresolvable watched roots during digest polling.
+          }
+        }
+        const sortedRoots = [...watchedRoots].sort((a, b) => a.localeCompare(b));
+        const projectDigests = await Promise.all(
+          sortedRoots.map(
+            async (root) => [root, await computeWorkspaceDigest(root)] as const,
+          ),
+        );
+        const now = Date.now();
+        for (const [filePath, seenAt] of recentOpenFiles) {
+          if (now - seenAt > OPEN_FILE_WATCH_TTL_MS) recentOpenFiles.delete(filePath);
+        }
+        const openFilesSorted = [...recentOpenFiles.keys()].sort((a, b) =>
+          a.localeCompare(b),
+        );
+        const openFileDigests = await Promise.all(
+          openFilesSorted.map(async (filePath) => {
             try {
-              const root = await getProjectRoot();
-              return root === null ? null : [root, await computeWorkspaceDigest(root)];
+              const info = await stat(filePath);
+              return `${filePath}:${info.size}:${Math.trunc(info.mtimeMs)}`;
             } catch {
-              return null;
+              return `${filePath}:gone`;
             }
-          })(),
+          }),
+        );
+        return JSON.stringify([
+          next.state,
+          next.intentsDir,
+          intentsDigest,
+          projectDigests,
+          openFileDigests,
         ]);
-        return JSON.stringify([next.state, next.intentsDir, intents, project]);
       };
 
       let lastDigest = await computeDigest();

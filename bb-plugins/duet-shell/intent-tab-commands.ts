@@ -27,13 +27,28 @@ export function watchIntentModifier(
     }
   };
   const hide = () => show(null);
-  target.addEventListener("keydown", onKey, true);
-  target.addEventListener("keyup", onKey, true);
+  const capture = { capture: true };
+  target.addEventListener("keydown", onKey, capture);
+  target.addEventListener("keyup", onKey, capture);
   target.addEventListener("blur", hide);
   return () => {
-    target.removeEventListener("keydown", onKey, true);
-    target.removeEventListener("keyup", onKey, true);
+    target.removeEventListener("keydown", onKey, capture);
+    target.removeEventListener("keyup", onKey, capture);
     target.removeEventListener("blur", hide);
+  };
+}
+
+/**
+ * New thread in the Intent Tab on screen. BB's own New thread command holds the
+ * same default shortcut, so it works once the person clears that one:
+ * `bb settings keyboard set thread.new disabled`.
+ */
+export function newThreadCommand<Navigate>(open: (navigate: Navigate) => void) {
+  return {
+    id: "new-thread",
+    title: "New thread in this Intent Tab",
+    defaultShortcut: { key: "n", mod: true },
+    run: ({ navigate }: { navigate: Navigate }) => open(navigate),
   };
 }
 

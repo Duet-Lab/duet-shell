@@ -18,6 +18,7 @@ export type DuetAvailability =
   | {
       state: "ready";
       intentsDir: string;
+      deployRoot: string;
       backendUrl: string;
       mcpUrl: string;
     }
@@ -27,6 +28,8 @@ export type DuetAvailability =
     }
   | {
       state: "backend-offline";
+      intentsDir: string;
+      deployRoot: string;
       backendUrl: string;
       message: string;
     };
@@ -131,8 +134,8 @@ export async function probeDuetAvailability(
   const port = readDuetPort(pointer);
   const backendUrl = `http://127.0.0.1:${port}`;
   const mcpUrl = env.DUET_MCP_URL || `${backendUrl}/mcp`;
-  const intentsDir =
-    override !== "" ? override : join(pointer.duetDataPath, "intents", "bb");
+  const deployRoot = join(pointer.duetDataPath, "intents", "bb");
+  const intentsDir = override !== "" ? override : deployRoot;
 
   const fetchFn = options.fetchImpl ?? fetch;
   try {
@@ -142,6 +145,8 @@ export async function probeDuetAvailability(
     if (!response.ok) {
       return {
         state: "backend-offline",
+        intentsDir,
+        deployRoot,
         backendUrl,
         message: `Duet Host returned HTTP ${response.status} (${backendUrl}) — start Duet Host.`,
       };
@@ -154,6 +159,8 @@ export async function probeDuetAvailability(
     if (status !== "ok") {
       return {
         state: "backend-offline",
+        intentsDir,
+        deployRoot,
         backendUrl,
         message: `Duet Host is not ready (${backendUrl}) — start Duet Host.`,
       };
@@ -161,12 +168,14 @@ export async function probeDuetAvailability(
   } catch {
     return {
       state: "backend-offline",
+      intentsDir,
+      deployRoot,
       backendUrl,
       message: `Duet Host is offline (${backendUrl}) — start Duet Host.`,
     };
   }
 
-  return { state: "ready", intentsDir, backendUrl, mcpUrl };
+  return { state: "ready", intentsDir, deployRoot, backendUrl, mcpUrl };
 }
 
 export function toDuetStatusWire(availability: DuetAvailability): DuetStatusWire {

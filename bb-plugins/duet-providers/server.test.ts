@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,9 +8,15 @@ import type {
   PluginProviderDeclaration,
   PluginProviderOptionsContext,
 } from "@get-bb/plugin-sdk";
-import plugin from "./server.ts";
+import plugin, { firstAgentName } from "./server.ts";
 
 type ListedProject = Awaited<ReturnType<BbPluginApi["sdk"]["projects"]["list"]>>[number];
+
+function writeAgent(workspace: string, name: string) {
+  const dir = join(workspace, ".agents", "agents", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "agent.md"), `# ${name}\n`, "utf8");
+}
 
 function makeProject(id: string, path: string): ListedProject {
   return {
@@ -35,11 +41,17 @@ function makeProject(id: string, path: string): ListedProject {
   };
 }
 
-function setupHost(listProjects: () => Promise<ListedProject[]>) {
+function setupHost(
+  listProjects: () => Promise<ListedProject[]>,
+  primaryHostId: string | null = "host_1",
+) {
   let provider: PluginProviderDeclaration | null = null;
   const bb = {
     log: { info() {}, error() {} },
-    sdk: { projects: { list: listProjects } },
+    sdk: {
+      projects: { list: listProjects },
+      system: { config: async () => ({ primaryHostId }) },
+    },
     providers: {
       register(declaration: PluginProviderDeclaration) {
         provider = declaration;
@@ -66,11 +78,13 @@ function setupHost(listProjects: () => Promise<ListedProject[]>) {
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-test("project created after load is found on retry", async (t) => {
+test("project created after load is found on retry and empty directories without agent.md are ignored", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "duet-providers-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const workspace = join(root, "alpha");
-  mkdirSync(join(workspace, ".agents", "agents", "Alpha"), { recursive: true });
+  mkdirSync(join(workspace, ".agents", "agents", "00_EmptyDir"), { recursive: true });
+  writeAgent(workspace, "Alpha");
+  assert.equal(firstAgentName(workspace), "Alpha");
 
   let projects: ListedProject[] = [];
   const host = setupHost(async () => projects);
@@ -87,7 +101,7 @@ test("renamed project folder is picked up on retry", async (t) => {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const oldDir = join(root, "proto");
   const newDir = join(root, "final");
-  mkdirSync(join(oldDir, ".agents", "agents", "Proto"), { recursive: true });
+  writeAgent(oldDir, "Proto");
 
   let currentPath = oldDir;
   const host = setupHost(async () => [makeProject("proj_1", currentPath)]);
@@ -101,4 +115,19 @@ test("renamed project folder is picked up on retry", async (t) => {
   await tick();
 
   assert.deepEqual(host.derive("proj_1").acpLaunchSpec.args, ["acp", "--agent", "Proto"]);
+});
+
+test("never reads local agent directories when primaryHostId is unknown or source belongs to another host", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "duet-providers-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "remote");
+  writeAgent(dir, "RemoteAgent");
+
+  const unknownPrimary = setupHost(async () => [makeProject("proj_1", dir)], null);
+  await tick();
+  assert.throws(() => unknownPrimary.derive("proj_1"), /does not know the folder/);
+
+  const otherHost = setupHost(async () => [makeProject("proj_1", dir)], "host_2");
+  await tick();
+  assert.throws(() => otherHost.derive("proj_1"), /does not know the folder/);
 });

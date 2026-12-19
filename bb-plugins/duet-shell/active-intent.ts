@@ -18,6 +18,10 @@ export function publishActiveIntent(next: ActiveIntent) {
   notify();
 }
 
+export function activeIntent(): ActiveIntent {
+  return active;
+}
+
 export function publishDuetReady(next: boolean) {
   if (duetReady === next) return;
   duetReady = next;

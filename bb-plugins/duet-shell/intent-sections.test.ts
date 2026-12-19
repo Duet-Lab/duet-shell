@@ -1,14 +1,33 @@
-import { deepStrictEqual, equal, throws } from "node:assert/strict";
+import { deepStrictEqual, equal, match, throws } from "node:assert/strict";
 import test from "node:test";
 import {
   bindIntentSections,
   createIntentSelection,
   focusTicket,
   intentLabel,
+  parseIntentYaml,
   threadDestination,
+  ticketForSection,
+  type IntentTab,
 } from "./intent-sections.ts";
 
-test("tab labels omit only a matching focus ticket prefix without renaming the section", () => {
+function intent(fileName: string, name: string, sectionId: string): IntentTab {
+  return {
+    id: fileName,
+    fileName,
+    sectionId,
+    name,
+    emoji: "",
+    color: null,
+    path: null,
+  };
+}
+
+function section(id: string, name: string) {
+  return { id, name, createdAt: 0, updatedAt: 0 };
+}
+
+test("tab labels omit only a matching focus ticket prefix without affecting section identity", () => {
   const tab = { name: "LABX01 Studio", ticket: "@LABX01" };
   equal(intentLabel(tab), "Studio");
   equal(tab.name, "LABX01 Studio");
@@ -19,20 +38,54 @@ test("tab labels omit only a matching focus ticket prefix without renaming the s
   equal(intentLabel({ name: "LABX01", ticket: "LABX01" }), "LABX01");
 });
 
-test("a composer targets its own tab even when another window selected a different one", () => {
-  const sun = { ...intent("sun.yml", "Sun"), ticket: "@LABX01", sectionId: "s" };
-  const moon = { ...intent("moon.yml", "Moon"), ticket: "LABX02", sectionId: "m" };
+test("parseIntentYaml requires explicit sectionId and handles inline comments on quoted scalars", () => {
+  const raw = [
+    "# Tab definition",
+    'ticket: "LABX01" # focus ticket comment',
+    "sectionId: sec_solar",
+    'emoji: "☀️"',
+    'name: "LABX01 Solar" # display name',
+    'color: "#6b3fa0"',
+    'path: "@StudioDesk"',
+    "",
+  ].join("\n");
+  const parsed = parseIntentYaml("Solar.yaml", raw);
+  equal(parsed.ticket, "LABX01");
+  equal(focusTicket(parsed.ticket), "LABX01");
+  equal(parsed.sectionId, "sec_solar");
+  equal(parsed.name, "LABX01 Solar");
+  equal(parsed.path, "@StudioDesk");
+
+  throws(() => parseIntentYaml("NoSection.yaml", "ticket: LABX01\nname: Solar\n"), /Missing or invalid sectionId/);
+  throws(() => parseIntentYaml("Empty.yaml", ""), /non-empty YAML mapping/);
+  throws(() => parseIntentYaml("EmptyMap.yaml", "{}\n"), /Empty Intent Tab/);
+  throws(() => parseIntentYaml("BadTicket.yaml", "ticket: la\nsectionId: sec_solar\n"), /Invalid ticket/);
+  throws(() => parseIntentYaml("ArraySection.yaml", "ticket: LABX01\nsectionId: []\n"), /Missing or invalid sectionId/);
+  throws(() => parseIntentYaml("BlankSection.yaml", 'ticket: LABX01\nsectionId: "   "\n'), /Missing or invalid sectionId/);
+});
+
+test("a composer targets its own tab section independently of other windows", () => {
+  const sun = { ...intent("sun.yml", "Sun", "s"), ticket: "@LABX01" };
+  const moon = { ...intent("moon.yml", "Moon", "m"), ticket: "LABX02" };
   const selection = createIntentSelection();
   const tabs = selection.refresh([sun, moon]);
-  selection.select(moon.id);
+  selection.watch("window-1", sun.id);
+  selection.watch("window-2", moon.id);
+  deepStrictEqual(
+    selection.watchedTabs().map(({ id }) => id),
+    [sun.id, moon.id],
+  );
   const target = threadDestination(tabs, focusTicket(sun.ticket)!, sun.id);
   deepStrictEqual(target, { sectionId: "s", pluginMetadata: { tab: "LABX01" } });
-  equal(selection.sectionForNewThread({ ...target, originPluginId: "duet-shell", parentThreadId: null }), null);
+  equal(ticketForSection(tabs, "s"), "LABX01");
+  equal(ticketForSection(tabs, "m"), "LABX02");
+  equal(ticketForSection(tabs, "unknown"), undefined);
+  equal(ticketForSection(tabs, null), undefined);
 });
 
 test("a missing, reassigned or duplicated focus ticket cannot redirect a draft", () => {
-  const sun = { ...intent("sun.yml", "Sun"), ticket: "LABX01", sectionId: "s" };
-  const moon = { ...intent("moon.yml", "Moon"), ticket: "@LABX01", sectionId: "m" };
+  const sun = { ...intent("sun.yml", "Sun", "s"), ticket: "LABX01" };
+  const moon = { ...intent("moon.yml", "Moon", "m"), ticket: "@LABX01" };
   equal(focusTicket(""), undefined);
   equal(focusTicket("LABX01 extra"), undefined);
   throws(() => threadDestination([], sun.ticket, sun.id), /No Intent Tab/);
@@ -40,112 +93,93 @@ test("a missing, reassigned or duplicated focus ticket cannot redirect a draft",
   throws(() => threadDestination([sun, moon], sun.ticket, sun.id), /Multiple/);
 });
 
-function intent(fileName: string, name: string) {
-  return { id: fileName, fileName, name, emoji: "", color: null, path: null };
-}
-
-function section(id: string, name: string) {
-  return { id, name, createdAt: 0, updatedAt: 0 };
-}
-
-test("reuses known sections and creates missing sections once", async () => {
+test("binds strictly by sectionId regardless of display names and reports unknown or duplicate sectionIds as conflicts", async () => {
   const existing = [
-    section("sec_duet", "StudioDesk"),
-    section("sec_research", "Research"),
-    section("sec_personal", "Personal"),
+    section("sec_alpha", "Completely Renamed In BB"),
+    section("sec_beta_1", "Research"),
+    section("sec_beta_2", "Research Second"),
+    section("sec_original", "OriginalProject"),
   ];
-  const created: string[] = [];
   const sections = {
     async list() {
       return existing;
     },
-    async create({ name }: { name: string }) {
-      created.push(name);
-      const added = section("sec_new", name);
-      existing.push(added);
-      return added;
-    },
   };
-  const intents = [
-    intent("Intent1.yaml", "StudioDesk"),
-    intent("Intent2.yaml", "Research"),
-    intent("Intent3.yml", "New"),
-  ];
-  const first = await bindIntentSections(intents, sections);
-  deepStrictEqual(
-    first.map(({ sectionId }) => sectionId),
-    ["sec_duet", "sec_research", "sec_new"],
+
+  // Two tabs with identical display name "Research" and a renamed BB section all
+  // bind purely by sectionId without touching section names or creating anything.
+  const clean = await bindIntentSections(
+    [
+      intent("Alpha.yaml", "StudioDesk", "sec_alpha"),
+      intent("Research1.yaml", "Research", "sec_beta_1"),
+      intent("Research2.yml", "Research", "sec_beta_2"),
+    ],
+    sections,
   );
-  deepStrictEqual(await bindIntentSections(intents, sections), first);
-  deepStrictEqual(created, ["New"]);
+  deepStrictEqual(
+    clean.tabs.map(({ id, sectionId }) => [id, sectionId]),
+    [
+      ["Alpha.yaml", "sec_alpha"],
+      ["Research1.yaml", "sec_beta_1"],
+      ["Research2.yml", "sec_beta_2"],
+    ],
+  );
+
+  // Unknown sectionId is reported as a conflict and omitted, never matched by name!
+  const withUnknown = await bindIntentSections(
+    [
+      intent("Alpha.yaml", "StudioDesk", "sec_alpha"),
+      intent("Deleted.yaml", "Research", "sec_gone"),
+    ],
+    sections,
+  );
+  deepStrictEqual(
+    withUnknown.tabs.map(({ id, sectionId }) => [id, sectionId]),
+    [["Alpha.yaml", "sec_alpha"]],
+  );
+  equal(withUnknown.conflicts.length, 1);
+  match(withUnknown.conflicts[0], /Deleted\.yaml.*sec_gone/);
+
+  // A copied YAML claims its original's section: neither binds until the person fixes it.
+  const duplicate = await bindIntentSections(
+    [
+      intent("AAA001 Copy.yaml", "AAA001 Copy", "sec_original"),
+      intent("ZZZ001 Original.yaml", "ZZZ001 Original", "sec_original"),
+    ],
+    sections,
+  );
+  deepStrictEqual(duplicate.tabs, []);
+  equal(duplicate.conflicts.length, 1);
+  match(duplicate.conflicts[0], /AAA001 Copy\.yaml, ZZZ001 Original\.yaml/);
 });
 
-test("two files with the same label map to distinct BB sections", async () => {
-  const intents = [
-    intent("Research.yaml", "Research"),
-    intent("Research.yml", "Research"),
-    intent("Other.yaml", "Research (Research.yml)"),
-  ];
-  const tabs = await bindIntentSections(intents, {
-    async list() {
-      return [];
-    },
-    async create({ name }) {
-      return section(name, name);
-    },
-  });
-  deepStrictEqual(
-    tabs.map(({ sectionId }) => sectionId),
-    ["Research", "Research (Research.yml, 2)", "Research (Research.yml)"],
-  );
-});
-
-test("unplaced top-level threads follow the acknowledged tab", () => {
-  const selection = createIntentSelection();
+test("multiple client windows watch their own active tabs and stale closed windows expire", () => {
+  let clock = 10_000;
+  const selection = createIntentSelection({ now: () => clock, clientTtlMs: 60_000 });
   const duet = {
-    ...intent("Intent1.yaml", "StudioDesk"),
-    sectionId: "sec_duet",
+    ...intent("Intent1.yaml", "StudioDesk", "sec_duet"),
     path: "@StudioDesk",
   };
-  const research = {
-    ...intent("Intent2.yaml", "Research"),
-    sectionId: "sec_research",
-  };
-  const thread = {
-    originPluginId: null,
-    sectionId: null,
-    parentThreadId: null,
-  };
+  const research = intent("Intent2.yaml", "Research", "sec_research");
   selection.refresh([duet, research]);
-  equal(selection.sectionForNewThread(thread), null);
-  equal(selection.select(duet.id), true);
-  equal(selection.get()?.path, "@StudioDesk");
-  equal(selection.sectionForNewThread(thread), duet.sectionId);
-  equal(selection.select("missing"), false);
-  equal(selection.sectionForNewThread(thread), duet.sectionId);
-  equal(selection.select(research.id), true);
-  equal(selection.get()?.path, null);
+  equal(selection.get(undefined), undefined);
+  equal(selection.watch("win-a", duet.id), true);
+  equal(selection.watch("win-b", research.id), true);
+  equal(selection.watch("win-c", "missing"), false);
   equal(selection.get(duet.id)?.path, "@StudioDesk");
-  equal(selection.sectionForNewThread(thread), research.sectionId);
-  equal(
-    selection.sectionForNewThread({ ...thread, sectionId: "sec_other" }),
-    null,
+  deepStrictEqual(
+    selection.watchedTabs().map(({ id }) => id),
+    [duet.id, research.id],
   );
-  equal(
-    selection.sectionForNewThread({ ...thread, parentThreadId: "thr_parent" }),
-    null,
+
+  clock += 40_000;
+  selection.watch("win-b", research.id);
+  clock += 25_000;
+  deepStrictEqual(
+    selection.watchedTabs().map(({ id }) => id),
+    [research.id],
   );
-  equal(
-    selection.sectionForNewThread({
-      ...thread,
-      originPluginId: "other-plugin",
-    }),
-    null,
-  );
-  selection.refresh([duet]);
-  equal(selection.sectionForNewThread(thread), null);
-  selection.select(duet.id);
-  equal(selection.select(null), true);
-  equal(selection.get(), undefined);
-  equal(selection.sectionForNewThread(thread), null);
+
+  selection.watch("win-b", null);
+  deepStrictEqual(selection.watchedTabs(), []);
 });

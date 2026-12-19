@@ -21,12 +21,13 @@ test("missing pointer file reports not-installed without calling fetch", async (
   equal(status.state, "not-installed");
 });
 
-test("pointer + machine config resolves DuetData/intents/bb and custom port", async (t) => {
+test("pointer + machine config resolves deployRoot separately from intentsDir override and custom port", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "duet-conn-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
   const dataDir = join(root, "DuetData");
   const configDir = join(root, "DuetConfig");
+  const customTabsDir = join(root, "CustomTabs");
   await mkdir(configDir, { recursive: true });
   const pointerPath = join(root, ".org.ve68.duet");
   await writeFile(
@@ -52,20 +53,42 @@ test("pointer + machine config resolves DuetData/intents/bb and custom port", as
     }) as typeof fetch,
   });
 
+  const expectedDeployRoot = join(dataDir, "intents", "bb");
   deepEqual(urls, ["http://127.0.0.1:21450/health"]);
   deepEqual(ready, {
     state: "ready",
-    intentsDir: join(dataDir, "intents", "bb"),
+    intentsDir: expectedDeployRoot,
+    deployRoot: expectedDeployRoot,
+    backendUrl: "http://127.0.0.1:21450",
+    mcpUrl: "http://127.0.0.1:21450/mcp",
+  });
+
+  const overridden = await probeDuetAvailability({
+    pointerPath,
+    intentsDirOverride: customTabsDir,
+    env: {},
+    fetchImpl: (async () =>
+      new Response(JSON.stringify({ status: "ok" }), { status: 200 })) as typeof fetch,
+  });
+  deepEqual(overridden, {
+    state: "ready",
+    intentsDir: customTabsDir,
+    deployRoot: expectedDeployRoot,
     backendUrl: "http://127.0.0.1:21450",
     mcpUrl: "http://127.0.0.1:21450/mcp",
   });
 
   const offline = await probeDuetAvailability({
     pointerPath,
+    intentsDirOverride: customTabsDir,
     env: {},
     fetchImpl: (async () => {
       throw new Error("ECONNREFUSED");
     }) as typeof fetch,
   });
   equal(offline.state, "backend-offline");
+  if (offline.state === "backend-offline") {
+    equal(offline.intentsDir, customTabsDir);
+    equal(offline.deployRoot, expectedDeployRoot);
+  }
 });

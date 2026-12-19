@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
-import { intentTabCommands, watchIntentModifier, type IntentModifier } from "./intent-tab-commands.ts";
+import { intentTabCommands, newThreadCommand, watchIntentModifier, type IntentModifier } from "./intent-tab-commands.ts";
 
 test("desktop defaults use Command on macOS and Alt on Windows and Linux", () => {
   for (const platform of ["mac", "windows", "linux"] as const) {
@@ -14,6 +14,14 @@ test("desktop defaults use Command on macOS and Alt on Windows and Linux", () =>
     });
   }
   equal(intentTabCommands(() => undefined)[0].defaultShortcut, undefined);
+});
+
+test("New thread is a BB command that opens the page through the surface that invoked it", () => {
+  const opened: string[] = [];
+  const command = newThreadCommand<string>((navigate) => opened.push(navigate));
+  deepStrictEqual(command.defaultShortcut, { key: "n", mod: true });
+  command.run({ navigate: "focused surface" });
+  deepStrictEqual(opened, ["focused surface"]);
 });
 
 for (const modifier of ["Meta", "Alt"] as const) {

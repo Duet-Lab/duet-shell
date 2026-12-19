@@ -358,80 +358,80 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     };
   }, [documentIntentId, filePath]);
 
+  const resolvedRequest = useMemo(
+    () =>
+      filePath && documentIntentId
+        ? { path: filePath, intentId: documentIntentId }
+        : null,
+    [filePath, documentIntentId],
+  );
+
+  const requestSeqRef = useRef(0);
+
+  const fetchDocument = useCallback(
+    (req: { path: string; intentId: string }, mode: "initial" | "reload" | "refresh") => {
+      const seq = ++requestSeqRef.current;
+      if (mode !== "refresh") setIsLoading(true);
+      rpc.call("readWorkspaceFile", req).then(
+        (result) => {
+          if (seq !== requestSeqRef.current) return;
+          if (mode === "initial") {
+            setFile(result);
+            setMarkdownMode("preview");
+          } else {
+            setFile((prev) => {
+              if (prev?.path !== result.path) {
+                setMarkdownMode("preview");
+              }
+              return result;
+            });
+          }
+          setError(null);
+          setIsLoading(false);
+        },
+        (cause: unknown) => {
+          if (seq !== requestSeqRef.current) return;
+          setError(cause instanceof Error ? cause.message : String(cause));
+          setIsLoading(false);
+        },
+      );
+    },
+    [rpc],
+  );
+
   const loadFile = useCallback(() => {
-    if (!filePath) {
+    if (!resolvedRequest) {
+      requestSeqRef.current += 1;
       setFile(null);
       setError(null);
       return;
     }
-    setIsLoading(true);
-    rpc.call("readWorkspaceFile", fileRequest).then(
-      (result) => {
-        setFile((prev) => {
-          if (prev?.path !== result.path) {
-            setMarkdownMode("preview");
-          }
-          return result;
-        });
-        setError(null);
-        setIsLoading(false);
-      },
-      (cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
-        setIsLoading(false);
-      },
-    );
-  }, [rpc, filePath, fileRequest]);
+    fetchDocument(resolvedRequest, "reload");
+  }, [fetchDocument, resolvedRequest]);
 
   useEffect(() => {
-    let active = true;
-    if (!filePath) {
+    if (!resolvedRequest) {
+      requestSeqRef.current += 1;
       setFile(null);
       setError(null);
-      return;
+      return () => {
+        requestSeqRef.current += 1;
+      };
     }
-    setIsLoading(true);
-    rpc.call("readWorkspaceFile", fileRequest).then(
-      (result) => {
-        if (!active) return;
-        setFile(result);
-        setMarkdownMode("preview");
-        setError(null);
-        setIsLoading(false);
-      },
-      (cause: unknown) => {
-        if (!active) return;
-        setError(cause instanceof Error ? cause.message : String(cause));
-        setIsLoading(false);
-      },
-    );
+    fetchDocument(resolvedRequest, "initial");
     const onFocus = () => {
-      if (!active) return;
-      rpc.call("readWorkspaceFile", fileRequest).then(
-        (result) => {
-          if (!active) return;
-          setFile(result);
-          setError(null);
-        },
-        () => {},
-      );
+      fetchDocument(resolvedRequest, "refresh");
     };
     window.addEventListener("focus", onFocus);
     return () => {
-      active = false;
+      requestSeqRef.current += 1;
       window.removeEventListener("focus", onFocus);
     };
-  }, [rpc, filePath, fileRequest]);
+  }, [fetchDocument, resolvedRequest]);
 
   useRealtime(WORKSPACE_CHANGED_CHANNEL, () => {
-    if (!filePath) return;
-    rpc.call("readWorkspaceFile", fileRequest).then(
-      (result) => {
-        setFile(result);
-        setError(null);
-      },
-      () => {},
-    );
+    if (!resolvedRequest) return;
+    fetchDocument(resolvedRequest, "refresh");
   });
 
   const isMarkdown = file?.kind === "text" && isMarkdownPath(file.path);
@@ -440,9 +440,9 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     const parsed = parseMarkdownDocument(file.content);
     return {
       frontmatter: parsed.frontmatter,
-      body: rewriteRelativeMarkdownImages(parsed.body, file.path, intentId),
+      body: rewriteRelativeMarkdownImages(parsed.body, file.path, documentIntentId),
     };
-  }, [isMarkdown, file, intentId]);
+  }, [isMarkdown, file, documentIntentId]);
 
   if (!filePath) {
     return (
@@ -564,7 +564,7 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
           <div className="min-h-full">
             <SourceCode
               content={file.content}
-              path={sourceCachePath(intentId, file.path, file.content)}
+              path={sourceCachePath(documentIntentId, file.path, file.content)}
             />
           </div>
         )}
@@ -817,9 +817,10 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
     const raf = requestAnimationFrame(syncBounds);
     const resizeObserver = new ResizeObserver(syncBounds);
     resizeObserver.observe(element);
+    const capture = { capture: true };
     window.addEventListener("resize", syncBounds);
     window.addEventListener("bb:browser-view-bounds-sync", syncBounds);
-    document.addEventListener("transitionend", syncBounds, true);
+    document.addEventListener("transitionend", syncBounds, capture);
 
     return () => {
       cancelAnimationFrame(raf);
@@ -827,7 +828,7 @@ function WebViewer({ tabId, intentId, siteId, initialUrl, restoring }: {
       resizeObserver.disconnect();
       window.removeEventListener("resize", syncBounds);
       window.removeEventListener("bb:browser-view-bounds-sync", syncBounds);
-      document.removeEventListener("transitionend", syncBounds, true);
+      document.removeEventListener("transitionend", syncBounds, capture);
       lastBoundsRef.current = null;
       desktopBrowser.setVisible({ tabId, visible: false });
       reclaimHostFocus(desktopBrowser);

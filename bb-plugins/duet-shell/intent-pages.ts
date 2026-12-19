@@ -73,6 +73,20 @@ export function createIntentPages() {
   };
 }
 
+/**
+ * The thread to show in place of one that was archived or deleted while it was
+ * open: the tab's top-level thread with the latest activity, if any is left.
+ */
+export function nextThread(
+  threads: readonly (Thread & Pick<PluginSidebarThread, "latestAttentionAt">)[],
+  sectionId: string,
+): string | undefined {
+  return threads
+    .filter((row) => row.sectionId === sectionId && row.parentThreadId === null &&
+      !row.isArchived && !row.isHidden)
+    .sort((a, b) => b.latestAttentionAt - a.latestAttentionAt)[0]?.id;
+}
+
 // Each BB window has its own renderer. Never put visited URLs in shared storage.
 export const intentPages = createIntentPages();
 

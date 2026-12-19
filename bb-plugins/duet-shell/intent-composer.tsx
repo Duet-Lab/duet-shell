@@ -85,8 +85,14 @@ function Draft({ draftKey, tab, intentId }: { draftKey: string; tab: string; int
         request.environment.environmentId !== target.environmentId) {
         throw new Error("BB has not selected this agent's environment yet. Check your agent and retry.");
       }
-      // The form may have been open for hours: deploy again right before the launch.
-      const current = await rpc.call("prepareAgent", { name: choice.name, tab, intentId }).catch((err: Error) => {
+      // The form may have been open for hours: deploy again right before the launch,
+      // and enforce provider-specific requirements (such as Codex trust) now that providerId is known.
+      const current = await rpc.call("prepareAgent", {
+        name: choice.name,
+        tab,
+        intentId,
+        providerId: request.providerId,
+      }).catch((err: Error) => {
         if (selection.current === choice) {
           setTarget(undefined);
           setError(String(err.message || err));

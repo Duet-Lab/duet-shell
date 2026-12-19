@@ -8,8 +8,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
-  experimental_matchesShortcutKey as matchesShortcutKey,
   experimental_ShortcutHint as ShortcutHint,
+  experimental_useActiveComposer as useActiveComposer,
   experimental_useCommandShortcut as useCommandShortcut,
   experimental_useSidebarThreads as useSidebarThreads,
   useBbContext,
@@ -20,7 +20,7 @@ import {
 import { publishActiveIntent, publishDuetReady } from "./active-intent";
 import type { DuetStatusWire } from "./duet-connection";
 import { focusTicket, intentLabel, type IntentTab } from "./intent-sections";
-import { intentPages, intentSubPath, openNewThread } from "./intent-pages";
+import { intentPages, intentSubPath, nextThread, openNewThread } from "./intent-pages";
 import { bindNewThread } from "./new-thread-entry";
 import { getDesktopBrowser, hasBlockingModalOverlay, useActiveMainView, webTabId } from "./workspace-viewers";
 import { bindWebShortcuts, reclaimHostFocus } from "./web-shortcuts";
@@ -38,6 +38,10 @@ const LOCAL_STORAGE_KEY = "duet-shell:active-intent:v1";
 const SESSION_STORAGE_KEY = "duet-shell:window-active-intent:v1";
 const BAR_HEIGHT = 40;
 const MIN_WIDTH_PX = 640;
+const CLIENT_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `win_${Math.random().toString(36).slice(2)}`;
 
 export function visibleIntentTabAt(index: number) {
   const tab = document.querySelectorAll<HTMLButtonElement>(
@@ -433,6 +437,36 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 `;
 }
 
+/**
+ * When the thread on screen is archived or deleted, BB falls back to its own
+ * New thread page. Show another thread of the tab instead, or the tab's launch
+ * page when none is left. A separate component, because the composer hook
+ * renders on every keystroke.
+ */
+function ArchivedThreadFallback({ tab }: { tab: IntentTab }) {
+  const navigate = useBbNavigate();
+  const { threadId, experimental_pluginPanel: panel } = useBbContext();
+  const { threads } = useSidebarThreads();
+  const onNativePage = useActiveComposer()?.scope.kind === "new-thread" && !threadId && !panel;
+  const opened = useRef<string | null>(null);
+  useEffect(() => {
+    const listed = (id: string) => threads.some((row) => row.id === id && !row.isArchived);
+    if (threadId) {
+      // An archived thread opened for reading is not one that was just archived.
+      if (listed(threadId)) opened.current = threadId;
+      else if (opened.current !== threadId) opened.current = null;
+      return;
+    }
+    if (panel) opened.current = null;
+    if (!onNativePage || opened.current === null || listed(opened.current)) return;
+    opened.current = null;
+    const next = nextThread(threads, tab.sectionId);
+    if (next) navigate.toThread(next);
+    else openNewThread(navigate, tab, true);
+  }, [threadId, panel, onNativePage, threads, tab, navigate]);
+  return null;
+}
+
 function IntentTabsBar() {
   const navigate = useBbNavigate();
   const { threadId, experimental_pluginPanel: panel } = useBbContext();
@@ -441,12 +475,10 @@ function IntentTabsBar() {
   const rpc = useRpc<typeof rpcContract>();
   const [intents, setIntents] = useState<IntentTab[] | null>(null);
   const [duetStatus, setDuetStatus] = useState<DuetStatusWire | null>(null);
+  const [conflicts, setConflicts] = useState<string[]>([]);
   const [storedActiveId, setStoredActiveId] = useState<string | null>(
     readInitialActiveIntentId,
   );
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [selectionFailed, setSelectionFailed] = useState(false);
-  const pendingSelection = useRef(Promise.resolve());
   const platform = desktopPlatform();
   const mac = platform === "mac";
   const fullScreen = useFullScreen(mac);
@@ -459,29 +491,18 @@ function IntentTabsBar() {
     setBindings(previous => previous[commandId] === shortcut
       ? previous : { ...previous, [commandId]: shortcut });
   }, []);
-  const guest = viewer?.kind === "web" && viewer.intentId === activeId
-    ? webTabId(viewer.intentId, viewer.id) : null;
-  useEffect(() => {
-    const browser = getDesktopBrowser();
-    if (!browser || !guest || !platform) return;
-    return bindWebShortcuts(browser, guest, modifier, bindings, setHeld, (index) => {
-      const tab = visibleIntentTabAt(index);
-      if (!tab || tab.hasAttribute("data-active")) return;
-      tab.click();
-    }, hasBlockingModalOverlay);
-  }, [guest, platform, modifier, bindings]);
 
   const loadIntents = useCallback(() => {
     rpc.call("listIntents").then(
       (result) => {
         setDuetStatus(result.duetStatus);
+        setConflicts(result.conflicts ?? []);
         if (result.duetStatus.state === "ready") {
           publishDuetReady(true);
           setIntents(result.intents);
         } else {
           publishDuetReady(false);
           publishActiveIntent(null);
-          setActiveId(null);
           setIntents([]);
         }
       },
@@ -509,14 +530,27 @@ function IntentTabsBar() {
   const duetUnavailable =
     duetStatus !== null && duetStatus.state !== "ready" ? duetStatus : null;
   const tabs = duetUnavailable ? [] : (intents ?? []);
-  const requestedId = duetUnavailable
-    ? null
-    : (tabs.find(({ id }) => id === storedActiveId)?.id ??
-      // Older versions saved the file stem rather than the full filename.
-      tabs.find(({ id }) => id.replace(/\.(?:ya?ml)$/i, "") === storedActiveId)?.id ??
-      tabs[0]?.id ??
-      null);
+  const activeId =
+    intents === null || duetUnavailable !== null
+      ? null
+      : (tabs.find(({ id }) => id === storedActiveId)?.id ??
+        // Older versions saved the file stem rather than the full filename.
+        tabs.find(({ id }) => id.replace(/\.(?:ya?ml)$/i, "") === storedActiveId)?.id ??
+        tabs[0]?.id ??
+        null);
   const activeIntent = tabs.find(({ id }) => id === activeId);
+  const guest = viewer?.kind === "web" && viewer.intentId === activeId
+    ? webTabId(viewer.intentId, viewer.id) : null;
+  useEffect(() => {
+    const browser = getDesktopBrowser();
+    if (!browser || !guest || !platform) return;
+    return bindWebShortcuts(browser, guest, modifier, bindings, setHeld, (index) => {
+      const tab = visibleIntentTabAt(index);
+      if (!tab || tab.hasAttribute("data-active")) return;
+      tab.click();
+    }, hasBlockingModalOverlay);
+  }, [guest, platform, modifier, bindings]);
+
   // Preserve the source hue, but keep the full window frame muted and dark.
   const activeColor = activeIntent?.color
     ? `oklch(from ${activeIntent.color} 48% min(c, 0.065) h)`
@@ -524,32 +558,64 @@ function IntentTabsBar() {
   const activeTicket = focusTicket(activeIntent?.ticket);
 
   useLayoutEffect(() => {
-    if (!activeIntent || !activeTicket) return;
-    return bindNewThread(() => openNewThread(navigate, activeIntent), matchesShortcutKey);
-  }, [activeIntent, activeTicket, navigate]);
+    publishActiveIntent(activeIntent ?? null);
+    if (activeId !== null) persistActiveIntentId(activeId);
+  }, [activeId, activeIntent]);
 
   useEffect(() => {
     if (intents === null || duetUnavailable !== null) return;
-    let superseded = false;
-    // Serial writes cannot arrive out of order on rapid clicks. Change the
-    // visible section only once the server will file new threads there.
-    pendingSelection.current = pendingSelection.current.then(async () => {
-      if (superseded) return;
-      try {
-        await rpc.call("selectIntent", { intentId: requestedId });
-        if (superseded) return;
-        setActiveId(requestedId);
-        publishActiveIntent(intents.find(({ id }) => id === requestedId) ?? null);
-        setSelectionFailed(false);
-        if (requestedId !== null) persistActiveIntentId(requestedId);
-      } catch {
-        if (!superseded) setSelectionFailed(true);
-      }
-    });
-    return () => {
-      superseded = true;
+    const notify = () => {
+      void rpc.call("watchIntent", { clientId: CLIENT_ID, intentId: activeId }).catch(() => {});
     };
-  }, [rpc, intents, requestedId, duetUnavailable]);
+    notify();
+    const heartbeat = window.setInterval(notify, 120_000);
+    return () => {
+      window.clearInterval(heartbeat);
+    };
+  }, [rpc, intents, activeId, duetUnavailable]);
+
+  useEffect(() => {
+    const release = () => {
+      void rpc.call("watchIntent", { clientId: CLIENT_ID, intentId: null }).catch(() => {});
+    };
+    window.addEventListener("pagehide", release);
+    return () => {
+      window.removeEventListener("pagehide", release);
+      release();
+    };
+  }, [rpc]);
+
+  useLayoutEffect(() => {
+    if (duetUnavailable !== null || tabs.length === 0) return;
+    const openActive =
+      activeIntent && activeTicket ? () => openNewThread(navigate, activeIntent) : null;
+    const openSection = (sectionId: string) => {
+      const target = tabs.find((tab) => tab.sectionId === sectionId);
+      if (!target) return false;
+      if (target.id !== activeId) {
+        if (activeIntent) {
+          intentPages.leave(activeIntent, panel ? null : threadId, panel ? viewer : null, threads);
+        }
+        publishActiveIntent(target);
+        persistActiveIntentId(target.id);
+        setStoredActiveId(target.id);
+      }
+      openNewThread(navigate, target);
+      return true;
+    };
+    return bindNewThread(openActive, openSection);
+  }, [
+    duetUnavailable,
+    tabs,
+    activeId,
+    activeIntent,
+    activeTicket,
+    navigate,
+    panel,
+    threadId,
+    viewer,
+    threads,
+  ]);
 
   // Only a confirmed change of tabs should navigate. Keep deep links on startup
   // and leave the current page alone when BB refreshes the sidebar or window.
@@ -575,9 +641,7 @@ function IntentTabsBar() {
   }, [activeId, activeIntent, threads, navigate, viewer]);
 
   const handleSelect = (id: string) => {
-    if (id === requestedId) {
-      if (selectionFailed) loadIntents();
-    } else {
+    if (id !== activeId) {
       if (activeIntent && activeIntent.id !== id) {
         intentPages.leave(activeIntent, panel ? null : threadId, panel ? viewer : null, threads);
       }
@@ -587,6 +651,7 @@ function IntentTabsBar() {
 
   return (
     <>
+      {activeIntent && <ArchivedThreadFallback tab={activeIntent} />}
       <style>{shellCss(mac, fullScreen, activeColor)}</style>
       <style>{duetUnavailable ? "" : inactiveSectionsCss(tabs, activeId)}</style>
       <div
@@ -598,6 +663,16 @@ function IntentTabsBar() {
             <span className="dit-offline-dot" aria-hidden="true" />
             <span className="dit-offline-msg" title={duetUnavailable.message}>
               {duetUnavailable.message}
+            </span>
+            <button type="button" className="dit-retry" onClick={loadIntents}>
+              Retry
+            </button>
+          </div>
+        ) : tabs.length === 0 && conflicts.length > 0 ? (
+          <div className="dit-offline" role="alert">
+            <span className="dit-offline-dot" aria-hidden="true" />
+            <span className="dit-offline-msg" title={conflicts.join("\n")}>
+              {conflicts[0]}
             </span>
             <button type="button" className="dit-retry" onClick={loadIntents}>
               Retry
@@ -623,7 +698,7 @@ function IntentTabsBar() {
                     role="tab"
                     aria-selected={isActive}
                     onKeyDown={(event) => {
-                      if (event.key === "Enter" && isActive && intent.id === requestedId) {
+                      if (event.key === "Enter" && isActive) {
                         event.preventDefault();
                         openNewThread(navigate, intent);
                       }
@@ -637,7 +712,7 @@ function IntentTabsBar() {
                     data-no-sep={hideSeparator ? "" : undefined}
                     onClick={() => handleSelect(intent.id)}
                     onDoubleClick={() => {
-                      if (isActive && intent.id === requestedId) openNewThread(navigate, intent);
+                      if (isActive) openNewThread(navigate, intent);
                     }}
                   >
                     {intent.emoji ? (
@@ -654,9 +729,19 @@ function IntentTabsBar() {
                 );
               })}
             </div>
-            {selectionFailed ? (
-              <span role="status" style={{ alignSelf: "center" }}>
-                Could not select intent. Try again.
+            {conflicts.length > 0 ? (
+              <span
+                role="alert"
+                className="dit-ticket"
+                title={conflicts.join("\n")}
+                style={{
+                  marginLeft: 8,
+                  color: "#f59e0b",
+                  cursor: "help",
+                  flexShrink: 0,
+                }}
+              >
+                {`⚠ ${conflicts.length} tab conflict${conflicts.length > 1 ? "s" : ""}`}
               </span>
             ) : null}
           </>
