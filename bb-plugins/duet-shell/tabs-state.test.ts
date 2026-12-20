@@ -69,6 +69,18 @@ test("an answer from before a move doesn't undo it", async () => {
   deepStrictEqual(ids(), ["B:active", "A:basket"]);
 });
 
+test("the tab of a ticket takes the place of the New intent it was chosen in", async () => {
+  const { server, state, ids } = fixture();
+  const newTab = (id: string) => ({ ...duetTab(id), ticket: null, new: id, name: null, icon: null, sectionId: null });
+  server.tabs = [newTab("new-1"), duetTab("A"), newTab("new-2"), duetTab("C", { place: "basket" })];
+  await state.refresh();
+  deepStrictEqual(state.snapshot.intents.map(({ name, isNew }) => [name, isNew]).slice(0, 2), [["New intent", true], ["A", undefined]]);
+  await state.known(duetTab("C"), "new-1");
+  deepStrictEqual(ids(), ["C:active", "A:active", "new-2:active"]);
+  await state.known(duetTab("A"), "new-2");
+  deepStrictEqual(ids(), ["C:active", "A:active"], "a tab on the bar stays where it is");
+});
+
 test("a tab that came back stands at the end of the row, before the Basket", async () => {
   const { server, state, ids } = fixture();
   server.tabs = [duetTab("A"), duetTab("B", { place: "basket" }), duetTab("C", { place: "basket" })];

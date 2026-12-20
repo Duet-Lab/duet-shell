@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal, match } from "node:assert/strict";
 import test from "node:test";
-import { buildTree, codeProblem, filterTree, pathTo, shelfRows, type BoardTicket, type NavigatorWorkspace, type TreeNode } from "./navigator-api.ts";
+import { buildTree, codeProblem, filterTree, pathTo, shelfRows, type BoardTicket, type NavigatorWorkspace, type TreeNode, navigatorPage, navigatorSubPath } from "./navigator-api.ts";
 
 const ws = (id: string, parent: string | null, code: string | null = null, type: NavigatorWorkspace["workspace_type"] = "ordinary"): NavigatorWorkspace => ({
   id, name: id, parent_id: parent, ticket_code: code, workspace_type: type, icon: null, description: null, manifest_error: type ? null : "broken",
@@ -48,4 +48,10 @@ test("a code is checked while it is typed", () => {
   match(codeProblem("CON", workspaces)!, /Windows/);
   for (const bad of ["", "AB", "Ab1"]) equal(codeProblem(bad, workspaces), "Three Latin letters");
   equal(codeProblem("NEW", workspaces), null);
+});
+
+test("the page names its New intent tab and the workspace in it", () => {
+  for (const [tab, workspace] of [["new-1", "Garden"], ["new-12", ""], ["", "Garden"], ["", ""], ["", "new-ideas"], ["new-1", "new-2"]]) {
+    deepStrictEqual(navigatorPage(navigatorSubPath(tab, workspace)), { tab, workspace });
+  }
 });

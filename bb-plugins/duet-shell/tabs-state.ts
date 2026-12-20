@@ -77,18 +77,22 @@ export function createTabsState({ probe, sections, fetchImpl, changed }: {
       publish({ ...snapshot, intents: applyPlaces(snapshot.intents, places) });
       return snapshot;
     },
-    /** A tab that Duet has just described: new, brought back, or with a fresher last page. */
-    async known(tab: DuetTab): Promise<IntentTab> {
+    /**
+     * A tab that Duet has just described: new, brought back, or with a fresher last page.
+     * `instead` is the New intent tab where its ticket was chosen. It goes, and a tab that joins the row takes its place.
+     */
+    async known(tab: DuetTab, instead?: string): Promise<IntentTab> {
       moves += 1;
       const [intent] = await sections.check([toIntentTab(tab)]);
       const rest = snapshot.intents.filter(({ id }) => id !== intent.id);
       const at = snapshot.intents.findIndex(({ id, place }) => id === intent.id && place === intent.place);
       if (at >= 0) rest.splice(at, 0, intent);
       else {
+        const left = rest.findIndex(({ id }) => id === instead);
         const basket = rest.findIndex(({ place }) => place === "basket");
-        rest.splice(basket < 0 ? rest.length : basket, 0, intent);
+        rest.splice(left >= 0 ? left : basket < 0 ? rest.length : basket, 0, intent);
       }
-      publish({ ...snapshot, intents: rest });
+      publish({ ...snapshot, intents: rest.filter(({ id }) => id !== instead) });
       return intent;
     },
   };

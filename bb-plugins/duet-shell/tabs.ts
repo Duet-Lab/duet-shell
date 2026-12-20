@@ -8,11 +8,13 @@ export type SavedPage = { file: string } | { url: string; scroll?: number } | { 
 
 /** A tab in an answer of Duet. */
 export interface DuetTab {
-  ticket: string;
+  /** Null for a New intent tab, which has its ID in `new`. */
+  ticket: string | null;
+  new?: string;
   place: TabPlace;
   sectionId: string | null;
   name: string | null;
-  icon: string;
+  icon: string | null;
   color: string | null;
   filesRoot: { address: string; path: string } | null;
   shelf: "work" | "backlog" | "archive" | null;
@@ -22,8 +24,10 @@ export interface DuetTab {
 }
 
 export interface IntentTab {
-  /** The ticket number: a ticket has at most one tab. */
+  /** The ticket number: a ticket has at most one tab. A New intent tab has an ID of its own, `new-1`. */
   id: string;
+  /** A tab without a ticket yet: the navigator is in it, to choose one. */
+  isNew?: true;
   place: TabPlace;
   /** Null when the tab can't open; `errors` says why. */
   sectionId: string | null;
@@ -51,13 +55,17 @@ export function focusTicket(value: unknown): string | undefined {
   return value.replace(/^@/, "");
 }
 
+const NEW_INTENT = { name: "New intent", emoji: "🌱" };
+
 export function toIntentTab(tab: DuetTab): IntentTab {
+  const id = tab.ticket ?? tab.new ?? "";
   return {
-    id: tab.ticket,
+    id,
+    ...(tab.ticket === null ? { isNew: true } : {}),
     place: tab.place,
     sectionId: tab.sectionId,
-    name: tab.name || tab.ticket,
-    emoji: tab.icon,
+    name: tab.ticket === null ? NEW_INTENT.name : tab.name || id,
+    emoji: tab.ticket === null ? NEW_INTENT.emoji : tab.icon ?? "",
     color: tab.color && SAFE_COLOR_RE.test(tab.color) ? tab.color : null,
     path: tab.filesRoot?.address ?? null,
     root: tab.filesRoot?.path ?? null,
@@ -101,7 +109,8 @@ export function applyPlaces(
   const row = (ids: readonly string[], place: TabPlace) =>
     ids.flatMap((id) => byId.get(id) ?? []).map((tab): IntentTab => ({ ...tab, place, paused: null }));
   const listed = new Set([...pinned, ...active]);
-  const basket = tabs.filter(({ id }) => !listed.has(id)).map((tab): IntentTab =>
+  // A New intent tab has nothing to keep: off the bar it is gone.
+  const basket = tabs.filter(({ id, isNew }) => !listed.has(id) && !isNew).map((tab): IntentTab =>
     tab.place === "basket" ? tab : { ...tab, place: "basket", paused: new Date().toISOString() });
   basket.sort((a, b) => Date.parse(b.paused ?? "1970-01-01") - Date.parse(a.paused ?? "1970-01-01"));
   return [...row(pinned, "pinned"), ...row(active, "active"), ...basket];
@@ -113,8 +122,9 @@ export function movedPlaces(
 ): { pinned: string[]; active: string[] } {
   const row = (place: TabPlace) => tabs.filter((tab) => tab.place === place).map((tab) => tab.id);
   const places = { pinned: row("pinned"), active: row("active") };
-  const from = tabs.find((tab) => tab.id === id)?.place;
-  if (!from || from === "basket" || (from === "pinned" && to === "basket")) return places;
+  const tab = tabs.find((tab) => tab.id === id);
+  const from = tab?.place;
+  if (!from || from === "basket" || (from === "pinned" && to === "basket") || (tab.isNew && to === "pinned")) return places;
   if (from === to && (before === undefined || before === id)) return places;
   const rest = { pinned: places.pinned.filter((row) => row !== id), active: places.active.filter((row) => row !== id) };
   if (to === "basket") return rest;

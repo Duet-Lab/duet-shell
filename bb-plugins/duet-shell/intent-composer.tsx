@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import {
   experimental_NewThreadComposer as NewThreadComposer,
   experimental_showErrorToast as showErrorToast,
@@ -17,8 +17,23 @@ import type { rpcContract } from "./server";
 // Window-local, just like the restored page. Agent changes never key the editor.
 const chosenAgents = new Map<string, string>();
 
+// The first prompt of a ticket whose manager didn't start. The person sends it from here to anyone.
+let unsent: Readonly<Record<string, string>> = {};
+const listeners = new Set<() => void>();
+
+export function keepPrompt(tab: string, prompt: string) {
+  unsent = { ...unsent, [tab]: prompt };
+  for (const listener of listeners) listener();
+}
+
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
+
 export function IntentComposer() {
   const intent = useActiveIntent();
+  const kept = useSyncExternalStore(subscribe, () => unsent);
   if (!intent) {
     return <p role="status" style={{ padding: 24 }}>Select a focus tab first.</p>;
   }
@@ -32,13 +47,13 @@ export function IntentComposer() {
           <h2 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>{intent.name}</h2>
           <code style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{tab}</code>
         </div>
-        <Draft key={draftKey} draftKey={draftKey} tab={tab} />
+        <Draft key={`${draftKey} ${tab in kept}`} draftKey={draftKey} tab={tab} prompt={kept[tab]} />
       </div>
     </div>
   );
 }
 
-function Draft({ draftKey, tab }: { draftKey: string; tab: string }) {
+function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; prompt?: string }) {
   const sdk = useSdk();
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -119,6 +134,7 @@ function Draft({ draftKey, tab }: { draftKey: string; tab: string }) {
         defaultProjectId={target?.projectId}
         defaultEnvironment={target ? { type: "reuse", environmentId: target.environmentId } : undefined}
         draftKey={draftKey}
+        initialPrompt={prompt}
         layout="document"
         focusRequest={focusRequest}
         onSubmit={async (request) => {
@@ -129,6 +145,8 @@ function Draft({ draftKey, tab }: { draftKey: string; tab: string }) {
             showErrorToast({ error, fallbackMessage: "Could not start the thread." });
             throw error;
           }
+          const { [tab]: _sent, ...rest } = unsent;
+          unsent = rest;
           // Navigation failure must not leave a sent draft ready for resubmission.
           if (!visible.current) return;
           try {

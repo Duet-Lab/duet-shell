@@ -1,11 +1,23 @@
 import { callDuet, DuetError } from "./duet-api.ts";
 import type { DuetTab, IntentTab } from "./tabs.ts";
 
-/** What the navigator asks to open: a ticket, a new one, or the Curator of a workspace. */
-export type OpenRequest =
-  | { existing: string }
-  | { workspace: string; new: string }
-  | { workspace: string; home: true };
+/**
+ * What the navigator asks to open: a ticket, a new one, or the Curator of a workspace.
+ *
+ * `prompt` is what the person wrote to start a new ticket. Duet gives the ticket
+ * only a number, and the manager names it from the prompt. With `existing` it
+ * belongs to a ticket made a moment ago whose tab didn't open then.
+ */
+export type OpenRequest = (
+  | { existing: string; prompt?: string }
+  | { workspace: string; prompt: string }
+  | { workspace: string; home: true }
+) & {
+  /** The New intent tab where it was chosen. The ticket's tab takes its place. */
+  instead?: string;
+};
+
+export const isNewTicket = (request: OpenRequest) => "workspace" in request && "prompt" in request;
 
 interface OpenedTicket {
   ticket: { number: string; name: string | null };
@@ -35,16 +47,19 @@ export interface OpenResult {
 export async function openTicket(request: OpenRequest, { backendUrl, createSection, known, fetchImpl }: {
   backendUrl: string;
   createSection: (ticket: string, name: string) => Promise<string>;
-  known: (tab: DuetTab) => Promise<IntentTab>;
+  known: (tab: DuetTab, instead?: string) => Promise<IntentTab>;
   fetchImpl?: typeof fetch;
 }): Promise<OpenResult> {
-  const open = (what: OpenRequest) => callDuet<OpenedTicket>(backendUrl, "/navigator/open", { body: what, timeoutMs: 90_000, fetchImpl });
+  const open = (body: object) => callDuet<OpenedTicket>(backendUrl, "/navigator/open", { body, timeoutMs: 90_000, fetchImpl });
+  const { instead } = request;
+  const isNew = isNewTicket(request);
   let opened: OpenedTicket;
   try {
-    opened = await open(request);
+    opened = await open("existing" in request ? { existing: request.existing, instead }
+      : isNew ? { workspace: request.workspace, new: "", instead } : request);
   } catch (error) {
     // Asking again could create a second ticket.
-    if (error instanceof DuetError && error.status === null && "new" in request) {
+    if (error instanceof DuetError && error.status === null && isNew) {
       throw new DuetError("Duet didn't confirm the new ticket. Check whether it is in the list before you create it again.", null);
     }
     throw error;
@@ -52,9 +67,9 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
   const ticket = { number: opened.ticket.number, name: opened.ticket.name || opened.ticket.number };
   const errors = opened.errors ?? [];
   try {
-    if (opened.tab) return { ticket, tab: await known(opened.tab), created: false, errors };
+    if (opened.tab) return { ticket, tab: await known(opened.tab, instead), created: false, errors };
     const answer = await createTab(ticket);
-    return { ticket, tab: await known(answer.tab), created: answer.created, errors };
+    return { ticket, tab: await known(answer.tab, instead), created: answer.created, errors };
   } catch (error) {
     return { ticket, tab: null, created: false, errors, failure: error instanceof Error ? error.message : String(error) };
   }
@@ -63,11 +78,11 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
     const sectionId = await createSection(number, name);
     let answer: { created: boolean; tab: DuetTab };
     try {
-      answer = await callDuet(backendUrl, "/tabs/create", { body: { ticket: number, sectionId }, fetchImpl });
+      answer = await callDuet(backendUrl, "/tabs/create", { body: { ticket: number, sectionId, instead }, fetchImpl });
     } catch (error) {
       if (!(error instanceof DuetError) || error.status !== null) throw error;
       // The tab may have been written and only the answer lost. The section stays either way.
-      const again = await open({ existing: number });
+      const again = await open({ existing: number, instead });
       if (!again.tab) throw error;
       answer = { created: false, tab: again.tab };
     }
@@ -82,3 +97,8 @@ export const MANAGER = {
     "briefly remind me what we want and where we stopped. If the goal isn't clear, ask one question about it. " +
     "Don't start on the plan, change files, or start other threads.",
 } as const;
+
+/** What to do with it is in the manager's own instructions. Everything after the first paragraph is the person's. */
+export const firstMessage = (prompt?: string): string => prompt
+  ? `The person is starting a new ticket. It has only a number so far. Set it up from their first prompt, which follows in their own words.\n\n${prompt}`
+  : MANAGER.message;

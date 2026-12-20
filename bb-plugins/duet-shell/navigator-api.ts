@@ -112,6 +112,15 @@ export function findNode(nodes: readonly TreeNode[], name: string): TreeNode | u
   }
 }
 
+// The navigator's page names the New intent tab it is in and the workspace chosen there.
+// A page from before it did, or one opened by hand, has no tab.
+export const navigatorSubPath = (tab: string, workspace: string) => [tab, workspace].filter(Boolean).join("/");
+
+export function navigatorPage(decoded: string): { tab: string; workspace: string } {
+  const [, tab = "", workspace = ""] = /^(?:(new-\d+)(?:\/|$))?(.*)$/.exec(decoded) ?? [];
+  return { tab, workspace };
+}
+
 export interface TicketRow { ticket: BoardTicket; child: boolean }
 
 /** A shelf as rows: programs and routines with their tickets under them, then the rest. */

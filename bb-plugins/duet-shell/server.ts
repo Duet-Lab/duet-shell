@@ -15,10 +15,10 @@ import {
 import { callDuet } from "./duet-api";
 import { probeDuetAvailability } from "./duet-connection";
 import { modelCatalog } from "./model-catalog";
-import { MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
+import { firstMessage, MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
 import { tabSections } from "./tab-sections";
 import { createTabSelection } from "./tab-selection";
-import { tabForTicket, threadDestination, type SavedPage, type TabPlace } from "./tabs";
+import { tabForTicket, threadDestination, type DuetTab, type SavedPage, type TabPlace } from "./tabs";
 import { createTabsState, type TabsSnapshot } from "./tabs-state";
 import { threadTickets } from "./thread-ticket";
 import { resolveProjectEntry } from "./project-entry";
@@ -205,6 +205,12 @@ export const rpcContract = defineRpcContract({
       "Expected a tab and its place",
     ),
     output: schema<TabsSnapshot>(isObjectRecord, "Expected tabs"),
+  },
+  /** Adds a New intent tab at the end of the row. */
+  newIntent: {
+    input: schema<null>((value) => value === null, "Expected null"),
+    output: schema<{ id: string; snapshot: TabsSnapshot }>(
+      (value) => isObjectRecord(value) && typeof value.id === "string" && isObjectRecord(value.snapshot), "Expected a tab"),
   },
   savePage: {
     input: schema<{ ticket: string; page: SavedPage }>(
@@ -494,7 +500,7 @@ export default async function plugin(bb: BbPluginApi) {
   // One launch per created tab. The window asks for the result separately, so a
   // saved page can be on screen meanwhile.
   const managers = new Map<string, Promise<string>>();
-  async function startManager(ticket: string): Promise<string> {
+  async function startManager(ticket: string, prompt?: string): Promise<string> {
     const execution = await catalog.resolve(MANAGER.model, MANAGER.effort);
     const { projectId, environmentId } = await prepareAgent(MANAGER.agent, ticket, execution.providerId);
     const thread = await spawnThread(bb.sdk, {
@@ -502,7 +508,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...execution,
       projectId,
       environment: { type: "reuse", environmentId },
-      input: [{ type: "text", text: MANAGER.message, mentions: [] }],
+      input: [{ type: "text", text: firstMessage(prompt), mentions: [] }],
       title: MANAGER.title,
     });
     return thread.id;
@@ -577,6 +583,11 @@ export default async function plugin(bb: BbPluginApi) {
       void state.refresh().catch(() => {});
       return snapshot;
     },
+    async newIntent() {
+      const { tab } = await explained(callDuet<{ tab: DuetTab }>(backendUrl(), "/tabs/new-intent", { body: {}, timeoutMs: 10_000 }));
+      const { id } = await state.known(tab);
+      return { id, snapshot: state.snapshot };
+    },
     async savePage({ ticket, page }) {
       await explained(callDuet(backendUrl(), "/tabs/save-page", { body: { ticket, page }, timeoutMs: 10_000 }));
       return null;
@@ -587,7 +598,7 @@ export default async function plugin(bb: BbPluginApi) {
       }));
       if (result.created) {
         const { number } = result.ticket;
-        const launch = startManager(number);
+        const launch = startManager(number, "prompt" in request ? request.prompt : undefined);
         managers.set(number, launch);
         launch.catch((error: unknown) =>
           bb.log.warn(`The manager of ${number} didn't start: ${error instanceof Error ? error.message : error}`));

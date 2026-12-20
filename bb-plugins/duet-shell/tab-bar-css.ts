@@ -153,7 +153,18 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   -webkit-app-region: no-drag;
 }
 [data-duet-intent-tabs-bar] .dit-pin { font-size: 15px; }
-[data-duet-intent-tabs-bar] .dit-plus { margin: 0 4px 6px; }
+/* A circle as tall as the colored part of a tab, and on the same line. */
+[data-duet-intent-tabs-bar] .dit-plus {
+  width: 23px;
+  min-width: 0;
+  height: 23px;
+  margin: 0 6px 5px -2px;
+  padding: 0;
+  border-radius: 50%;
+}
+[data-duet-intent-tabs-bar] .dit-plus > svg { width: 14px; height: 14px; stroke-width: 2.4; }
+/* Easier to hit than it looks. */
+[data-duet-intent-tabs-bar] .dit-plus::before { content: ""; position: absolute; inset: -5px; border-radius: 50%; }
 [data-duet-intent-tabs-bar] :is(.dit-pin, .dit-plus, .dit-basket):hover { background: var(--dit-hover); color: var(--dit-ink); }
 [data-duet-intent-tabs-bar] :is(.dit-pin, .dit-plus, .dit-basket, .dit-away, .dit-label):focus-visible {
   outline: none;
@@ -198,23 +209,28 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   cursor: inherit;
   outline: none;
 }
+/* A circle like that of the plus, only smaller, with an equal edge around it in the colored part of the tab. */
 [data-duet-intent-tabs-bar] .dit-away {
   position: relative;
   flex: none;
-  width: 20px;
-  height: 20px;
-  margin-right: 6px;
+  width: 17px;
+  height: 17px;
+  margin: 0 7px 1px 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 0;
   padding: 0;
-  border-radius: 5px;
+  border-radius: 50%;
   background: transparent;
   color: inherit;
   opacity: 0.65;
   cursor: pointer;
 }
+/* Odd sizes in an odd circle: the icon stands exactly in its center. */
+[data-duet-intent-tabs-bar] .dit-away > svg { width: 15px; height: 15px; }
+[data-duet-intent-tabs-bar] .dit-away > .dit-archive { width: 11px; height: 11px; }
+[data-duet-intent-tabs-bar] .dit-away::before { content: ""; position: absolute; inset: -3px; border-radius: 50%; }
 [data-duet-intent-tabs-bar] .dit-tab[data-active] .dit-away { opacity: 0.95; }
 [data-duet-intent-tabs-bar] .dit-tab .dit-away:hover { opacity: 1; background: color-mix(in srgb, currentColor 18%, transparent); }
 [data-duet-intent-tabs-bar] .dit-tab[data-closed] .dit-name { text-decoration: line-through; }
@@ -350,14 +366,12 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   background: var(--dit-frame);
   color: ${FRAME_INK};
 }
-[data-duet-intent-tabs-bar] :is(.dit-pin, .dit-plus).dit-tab {
+[data-duet-intent-tabs-bar] .dit-pin.dit-tab {
   align-self: flex-end;
   min-width: 44px;
   justify-content: center;
 }
 [data-duet-intent-tabs-bar] .dit-pin.dit-tab { font-size: 15px; }
-/* As wide as the plain plus with its margins, so the row doesn't move. */
-[data-duet-intent-tabs-bar] .dit-plus.dit-tab { min-width: 38px; margin: 0; }
 /* Chrome-style flared bottom corners matching top-tabs. */
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::before,
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::after {

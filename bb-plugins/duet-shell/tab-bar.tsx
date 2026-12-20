@@ -3,20 +3,20 @@ import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import { TabMenu, TabMenuItem } from "./tab-menu";
 import type { IntentTab } from "./tabs";
 import {
-  activeTabs, CLASSIC, dropIndex, makeRoom, neighborAfter, pausedAgo, pinnedTabs, PLUS, visiblePins,
+  activeTabs, CLASSIC, dropIndex, makeRoom, neighborAfter, pausedAgo, pinnedTabs, visiblePins,
   type Box, type Selection,
 } from "./window-tabs";
 
 const DRAG_THRESHOLD_PX = 4;
 export const CLASSIC_NAME = "Classic BB";
-/** Classic BB and the navigator are tabs without a ticket, and so without a color of their own. */
+/** Classic BB has no file in Duet, and so no color of its own. */
 export const NO_TICKET_COLOR = "#606060";
 
 export interface BarActions {
   select(id: Selection): void;
   /** A double click or Enter on the selected tab. */
   newThread(tab: IntentTab): void;
-  /** Off the bar, into the Basket. */
+  /** Off the bar, into the Basket. A New intent tab is gone. */
   putAway(tab: IntentTab): void;
   pin(tab: IntentTab): void;
   unpin(tab: IntentTab): void;
@@ -35,10 +35,16 @@ const PauseBars = () => (
   </svg>
 );
 
+const Cross = () => (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+    <path d="M5 5l6 6M11 5l-6 6" />
+  </svg>
+);
+
 const tabColor = (color: string | null): CSSProperties & Record<"--dit-tab-color", string | undefined> =>
   ({ "--dit-tab-color": color ?? undefined });
 
-const hint = (tab: IntentTab, ...more: string[]) => [`${tab.id} ${tab.name}`, ...tab.errors, ...more].join("\n");
+const hint = (tab: IntentTab, ...more: string[]) => [tab.isNew || tab.name === tab.id ? tab.name : `${tab.id} ${tab.name}`, ...tab.errors, ...more].join("\n");
 
 /** A menu of one action on a tab, opened with the right mouse button or the context menu key. */
 function useTabMenu(label: string, run: (tab: IntentTab) => void) {
@@ -56,7 +62,13 @@ function useTabMenu(label: string, run: (tab: IntentTab) => void) {
   };
 }
 
-export function Pins({ tabs, selected, actions }: { tabs: readonly IntentTab[]; selected: Selection; actions: BarActions }) {
+export function Pins({ tabs, selected, third, actions }: {
+  tabs: readonly IntentTab[];
+  selected: Selection;
+  /** What has the third place. */
+  third: Selection | null;
+  actions: BarActions;
+}) {
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const { onContextMenu, menu } = useTabMenu("Unpin", actions.unpin);
@@ -78,11 +90,13 @@ export function Pins({ tabs, selected, actions }: { tabs: readonly IntentTab[]; 
         aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon name="ChevronDown" className="size-4" aria-hidden="true" />
       </button>
-      {visiblePins(tabs, selected).map((tab) => pin(tab.id, <>{tab.emoji}{problem(tab)}</>, hint(tab), tab.color, {
+      {visiblePins(tabs, third).map((tab) => pin(tab.id, <>{tab.emoji}{problem(tab)}</>, hint(tab), tab.color, {
         onClick: () => actions.select(tab.id), onContextMenu: onContextMenu(tab),
         onDoubleClick: () => { if (tab.id === selected) actions.newThread(tab); },
       }))}
-      {selected === CLASSIC && pin(CLASSIC, <Icon name="Home" className="size-4" aria-hidden="true" />, CLASSIC_NAME, NO_TICKET_COLOR)}
+      {third === CLASSIC && pin(CLASSIC, <Icon name="Home" className="size-4" aria-hidden="true" />, CLASSIC_NAME, NO_TICKET_COLOR, {
+        onClick: () => actions.select(CLASSIC),
+      })}
       {menu}
       {open && button.current && (
         <TabMenu anchor={button.current} label="Pinned tabs" close={() => setOpen(false)}>
@@ -173,14 +187,16 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
           ...tabColor(tab.color),
           transform: drag ? `translateX(${index === drag.from ? drag.shift : makeRoom(drag.boxes, drag.from, drag.to, index)}px)` : undefined,
         };
-        const away = tab.archived ? "Archive" : "Pause";
+        const [away, awayHint, awayIcon] = tab.isNew ? ["Close", "Close", <Cross />]
+          : tab.archived ? ["Archive", "Archive: the ticket is closed, put its tab away", <Icon name="Archive" className="dit-archive" aria-hidden="true" />]
+            : ["Pause", "Pause: put the tab in the Basket", <PauseBars />];
         return (
-          <div key={tab.id} role="presentation" className="dit-tab" style={style} title={hint(tab, ...(isActive ? ["Double-click for a new thread"] : []))}
+          <div key={tab.id} role="presentation" className="dit-tab" style={style} title={hint(tab, ...(isActive && !tab.isNew ? ["Double-click for a new thread"] : []))}
             data-active={isActive ? "" : undefined} data-tinted={tab.color ? "" : undefined}
-            data-dragged={drag?.id === tab.id ? "" : undefined} data-closed={tab.sectionId === null ? "" : undefined}
+            data-dragged={drag?.id === tab.id ? "" : undefined} data-closed={tab.sectionId === null && !tab.isNew ? "" : undefined}
             data-no-sep={isActive || active[index + 1]?.id === selected || index === active.length - 1 ? "" : undefined}
             onPointerDown={onPointerDown(tab)} onPointerMove={onPointerMove}
-            onPointerUp={() => finish(true)} onPointerCancel={() => finish(false)} onContextMenu={onContextMenu(tab)}>
+            onPointerUp={() => finish(true)} onPointerCancel={() => finish(false)} onContextMenu={tab.isNew ? undefined : onContextMenu(tab)}>
             <button type="button" role="tab" className="dit-label" aria-selected={isActive} data-intent-id={tab.id}
               data-active={isActive ? "" : undefined}
               onKeyDown={(event) => {
@@ -192,12 +208,12 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
               <span className="dit-name">{tab.name}</span>
               {problem(tab)}
               {badge(index)}
-              {isActive ? <span className="dit-ticket">{tab.id}</span> : null}
+              {isActive && !tab.isNew ? <span className="dit-ticket">{tab.id}</span> : null}
             </button>
             <button type="button" className="dit-away" aria-label={`${away} ${tab.name}`}
-              title={tab.archived ? "Archive: the ticket is closed, put its tab away" : "Pause: put the tab in the Basket"}
+              title={awayHint}
               onPointerDown={(event) => event.stopPropagation()} onClick={() => actions.putAway(tab)}>
-              {tab.archived ? <Icon name="Archive" className="size-3" aria-hidden="true" /> : <PauseBars />}
+              {awayIcon}
             </button>
           </div>
         );
@@ -207,16 +223,11 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
   );
 }
 
-export function PlusTab({ selected, select }: { selected: Selection; select: (id: Selection) => void }) {
-  const on = selected === PLUS ? "" : undefined;
-  return (
-    <button type="button" className={selected === PLUS ? "dit-plus dit-tab" : "dit-plus"} aria-label="Open or start something"
-      title="Businesses and tickets" style={tabColor(NO_TICKET_COLOR)} aria-pressed={selected === PLUS}
-      data-selected={on} data-active={on} data-tinted={on} onClick={() => select(PLUS)}>
-      <Icon name="Plus" className="size-4" aria-hidden="true" />
-    </button>
-  );
-}
+export const PlusButton = ({ add }: { add: () => void }) => (
+  <button type="button" className="dit-plus" aria-label="New intent" title="New intent" onClick={add}>
+    <Icon name="Plus" aria-hidden="true" />
+  </button>
+);
 
 const BasketIcon = () => (
   <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.7"

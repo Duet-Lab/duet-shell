@@ -1,17 +1,19 @@
 import { useSyncExternalStore } from "react";
 import type { OpenRequest } from "./open-ticket";
 import type { OpenableTab } from "./tabs";
-import { PLUS, type Selection } from "./window-tabs";
+import type { Selection } from "./window-tabs";
 
 // What this window has selected, for the parts of the plugin outside the bar.
 interface WindowTab {
   selection: Selection | null;
   /** The selected tab, when it stands for a ticket. */
   tab: OpenableTab | null;
+  /** The selected tab has no ticket yet and shows the navigator. */
+  isNew: boolean;
   duetReady: boolean;
 }
 
-let current: WindowTab = { selection: null, tab: null, duetReady: false };
+let current: WindowTab = { selection: null, tab: null, isNew: false, duetReady: false };
 const listeners = new Set<() => void>();
 
 const shown = ({ selection, tab, duetReady }: WindowTab) =>
@@ -25,7 +27,7 @@ export function publishWindowTab(next: WindowTab) {
   for (const listener of listeners) listener();
 }
 
-export const navigatorSelected = (): boolean => current.selection === PLUS;
+export const navigatorSelected = (): boolean => current.isNew;
 
 function subscribe(listener: () => void) {
   listeners.add(listener);

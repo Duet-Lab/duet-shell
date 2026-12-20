@@ -1,7 +1,6 @@
 import { isOpenable, type IntentTab } from "./tabs.ts";
 
-// What a window has selected: a ticket number or one of two tabs without a ticket.
-export const PLUS = "+";
+// What a window has selected: the ID of a tab, or Classic BB, which Duet doesn't keep.
 export const CLASSIC = "classic";
 export type Selection = string;
 
@@ -10,23 +9,32 @@ const FIXED_PINS = 2;
 export const pinnedTabs = (tabs: readonly IntentTab[]) => tabs.filter(({ place }) => place === "pinned");
 export const activeTabs = (tabs: readonly IntentTab[]) => tabs.filter(({ place }) => place === "active");
 
-/** The first two pins always have an icon. A third place belongs to another pin while it is selected. */
-export function visiblePins(tabs: readonly IntentTab[], selected: Selection): IntentTab[] {
-  return pinnedTabs(tabs).filter(({ id }, index) => index < FIXED_PINS || id === selected);
+/**
+ * What has the third place: the last choice from the menu of pins beyond the first two,
+ * be it a pin or Classic BB. It stays there until another takes over.
+ */
+export function thirdPlace(tabs: readonly IntentTab[], selected: Selection | null, previous: Selection | null): Selection | null {
+  if (selected === CLASSIC) return CLASSIC;
+  return pinnedTabs(tabs).slice(FIXED_PINS).find(({ id }) => id === selected)?.id ?? previous;
 }
 
-const canSelect = (tab: IntentTab) => tab.place !== "basket" && isOpenable(tab);
+/** The first two pins always have an icon. The third place is empty when its tab is no longer pinned. */
+export function visiblePins(tabs: readonly IntentTab[], third: Selection | null): IntentTab[] {
+  return pinnedTabs(tabs).filter(({ id }, index) => index < FIXED_PINS || id === third);
+}
 
-/** Where a window starts: its last tab if that is still on the bar, else the first one that opens. */
+export const canSelect = (tab: IntentTab) => tab.place !== "basket" && (tab.isNew === true || isOpenable(tab));
+
+/** Where a window starts: its last tab if that is still on the bar, else the first one that opens, else Classic BB. */
 export function initialSelection(tabs: readonly IntentTab[], stored: Selection | null): Selection {
-  if (stored === PLUS || stored === CLASSIC) return stored;
+  if (stored === CLASSIC) return stored;
   const onBar = tabs.filter(canSelect);
-  return (onBar.find(({ id }) => id === stored) ?? onBar.find(({ place }) => place === "active") ?? onBar[0])?.id ?? PLUS;
+  return (onBar.find(({ id }) => id === stored) ?? onBar.find(({ place }) => place === "active") ?? onBar[0])?.id ?? CLASSIC;
 }
 
 /**
  * What a window selects when its tab leaves the bar, here or in another window:
- * the neighbor on the right, else on the left, else the first pin, else the plus.
+ * the neighbor on the right, else on the left, else the first pin, else Classic BB.
  */
 export function successor(before: readonly IntentTab[], now: readonly IntentTab[], gone: string): Selection {
   const row = activeTabs(before).map(({ id }) => id);
@@ -34,7 +42,7 @@ export function successor(before: readonly IntentTab[], now: readonly IntentTab[
   const left = new Set(now.filter(canSelect).filter(({ place }) => place === "active").map(({ id }) => id));
   return row.slice(at + 1).find((id) => left.has(id)) ??
     row.slice(0, Math.max(at, 0)).reverse().find((id) => left.has(id)) ??
-    now.find((tab) => tab.place === "pinned" && canSelect(tab))?.id ?? PLUS;
+    now.find((tab) => tab.place === "pinned" && canSelect(tab))?.id ?? CLASSIC;
 }
 
 export interface Box { left: number; width: number }

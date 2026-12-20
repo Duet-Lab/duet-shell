@@ -17,14 +17,16 @@ import {
   type Page,
 } from "./intent-pages";
 import { desktopPlatform, intentTabCommandIds, watchIntentModifier, type IntentModifier } from "./intent-tab-commands";
-import { chosenWorkspace } from "./navigator-store";
+import { navigatorSubPath } from "./navigator-api";
+import { keepPrompt } from "./intent-composer";
+import { chosenWorkspace, forgetNavigatorTab } from "./navigator-store";
 import { bindNewThread } from "./new-thread-entry";
 import type { OpenRequest } from "./open-ticket";
-import { ActiveRow, Basket, NO_TICKET_COLOR, Pins, PlusTab, type BarActions } from "./tab-bar";
+import { ActiveRow, Basket, NO_TICKET_COLOR, Pins, PlusButton, type BarActions } from "./tab-bar";
 import { shellCss } from "./tab-bar-css";
 import { applyPlaces, isOpenable, movedPlaces, type IntentTab, type OpenableTab, type TabPlace } from "./tabs";
 import type { TabsSnapshot } from "./tabs-state";
-import { CLASSIC, initialSelection, PLUS, successor, type Selection } from "./window-tabs";
+import { canSelect, CLASSIC, initialSelection, successor, thirdPlace, type Selection } from "./window-tabs";
 import { getDesktopBrowser, hasBlockingModalOverlay, useActiveMainView } from "./workspace-viewers";
 import { intentPages, onWebScroll, restoreWebPage, webPosition, webTabId } from "./web-pages";
 import { bindWebShortcuts, reclaimHostFocus } from "./web-shortcuts";
@@ -32,8 +34,6 @@ import type { rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
-const LOCAL_STORAGE_KEY = "duet-shell:active-intent:v1";
-const SESSION_STORAGE_KEY = "duet-shell:window-active-intent:v1";
 const CLIENT_ID =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -65,13 +65,16 @@ function IntentTabShortcut({ commandId, held, onBinding }: {
   return <ShortcutHint shortcut={shortcut} className="dit-shortcut" />;
 }
 
-/** BB has no slot for which sections are visible. Keep them mounted and hide those of other tabs. */
+/**
+ * BB has no slot for which sections are visible. Keep them mounted and hide those of other tabs.
+ * A ticket's tab also hides BB's own Threads group: threads without a section belong to Classic BB.
+ */
 function otherSectionsCss(tabs: readonly IntentTab[], selected: Selection | null): string {
-  return tabs
+  const hidden = tabs
     .filter((tab): tab is OpenableTab => isOpenable(tab) && tab.id !== selected)
-    .map(({ sectionId }) =>
-      `[data-sidebar="content"] [data-sidebar-section-id="${CSS.escape(sectionId)}"] { display: none !important; }`)
-    .join("\n");
+    .map(({ sectionId }) => `[data-sidebar-section-id="${CSS.escape(sectionId)}"]`);
+  if (selected !== null) hidden.push('[data-sidebar-visibility-group="threads"]');
+  return hidden.map((group) => `[data-sidebar="content"] ${group} { display: none !important; }`).join("\n");
 }
 
 function readStorage(storage: Storage, key: string): string | null {
@@ -90,12 +93,15 @@ function writeStorage(storage: Storage, key: string, value: string): void {
   }
 }
 
-const storedSelection = () =>
-  readStorage(window.sessionStorage, SESSION_STORAGE_KEY) ?? readStorage(window.localStorage, LOCAL_STORAGE_KEY);
+/** What a window shows on the bar is its own. A new window starts with what the last one had. */
+type WindowKey = "active-intent" | "third-place";
 
-function storeSelection(id: Selection): void {
-  writeStorage(window.sessionStorage, SESSION_STORAGE_KEY, id);
-  writeStorage(window.localStorage, LOCAL_STORAGE_KEY, id);
+const stored = (key: WindowKey) =>
+  readStorage(window.sessionStorage, `duet-shell:window-${key}:v1`) ?? readStorage(window.localStorage, `duet-shell:${key}:v1`);
+
+function store(key: WindowKey, id: string): void {
+  writeStorage(window.sessionStorage, `duet-shell:window-${key}:v1`, id);
+  writeStorage(window.localStorage, `duet-shell:${key}:v1`, id);
 }
 
 type DesktopWindowState = { isFullScreen: boolean };
@@ -195,6 +201,9 @@ function IntentTabsBar() {
   const latest = useRef<{ snapshot: TabsSnapshot | null; selected: Selection | null }>({ snapshot: null, selected: null });
   // Counts the person's choices of a tab or a page, so that a late answer to an earlier one doesn't pull them away.
   const choice = useRef(0);
+  // New intent tabs of this window whose ticket is being opened. Duet's list can say that one
+  // is gone before the answer says which ticket took its place: the window waits there for it.
+  const turning = useRef(new Set<string>());
   // Counts changes made here, so that an answer asked for before one doesn't undo it on screen.
   const change = useRef(0);
 
@@ -202,7 +211,7 @@ function IntentTabsBar() {
     choice.current += 1;
     latest.current.selected = id;
     setSelected(id);
-    storeSelection(id);
+    store("active-intent", id);
   }, []);
 
   const accept = useCallback((next: TabsSnapshot) => {
@@ -210,15 +219,17 @@ function IntentTabsBar() {
     latest.current.snapshot = next;
     setSnapshot(next);
     if (next.duetStatus.state !== "ready") return;
+    for (const { id, isNew } of before?.intents ?? []) {
+      if (isNew && !next.intents.some((tab) => tab.id === id)) forgetNavigatorTab(id);
+    }
     for (const { id, place } of next.intents) {
       if (place !== "basket") continue;
       intentPages.forget(id);
       saver.forget(id);
     }
     const now = latest.current.selected;
-    if (now === null) choose(initialSelection(next.intents, storedSelection()));
-    else if (now !== PLUS && now !== CLASSIC &&
-        !next.intents.some((tab) => tab.id === now && tab.place !== "basket" && isOpenable(tab))) {
+    if (now === null) choose(initialSelection(next.intents, stored("active-intent")));
+    else if (now !== CLASSIC && !turning.current.has(now) && !next.intents.some((tab) => tab.id === now && canSelect(tab))) {
       choose(successor(before?.intents ?? [], next.intents, now));
     }
   }, [choose, saver]);
@@ -252,9 +263,17 @@ function IntentTabsBar() {
   const unavailable = status !== null && status.state !== "ready" ? status : null;
   const tabs = snapshot && !unavailable ? snapshot.intents : EMPTY;
   const selection = snapshot && !unavailable ? selected : null;
+  const [lastThird, setLastThird] = useState(() => stored("third-place"));
+  const third = thirdPlace(tabs, selection, lastThird);
+  useEffect(() => {
+    if (third === lastThird || third === null) return;
+    setLastThird(third);
+    store("third-place", third);
+  }, [third, lastThird]);
   const found = tabs.find(({ id, place }) => id === selection && place !== "basket");
   const activeTab = found && isOpenable(found) ? found : null;
-  const color = selection === CLASSIC || selection === PLUS ? NO_TICKET_COLOR : activeTab?.color ?? null;
+  const isNew = found?.isNew === true;
+  const color = selection === CLASSIC ? NO_TICKET_COLOR : isNew || activeTab ? found?.color ?? null : null;
   const guest = viewer?.kind === "web" && viewer.intentId === activeTab?.id
     ? webTabId(viewer.intentId, viewer.id) : null;
 
@@ -272,8 +291,8 @@ function IntentTabsBar() {
   const frameColor = color ? `oklch(from ${color} 48% min(c, 0.065) h)` : null;
 
   useLayoutEffect(() => {
-    publishWindowTab({ selection, tab: activeTab, duetReady: status?.state === "ready" });
-  }, [selection, activeTab, status]);
+    publishWindowTab({ selection, tab: activeTab, isNew, duetReady: status?.state === "ready" });
+  }, [selection, activeTab, isNew, status]);
 
   const activeId = activeTab?.id ?? null;
   const ready = snapshot !== null && !unavailable;
@@ -404,11 +423,11 @@ function IntentTabsBar() {
 
   const show = useCallback((id: Selection, tab: OpenableTab | null) => {
     arrival.current = null;
-    if (id === PLUS) navigate.toPluginPanel("navigator", { subPath: chosenWorkspace() || undefined });
-    else if (id === CLASSIC) {
+    if (id === CLASSIC) {
       if (classicThread.current) navigate.toThread(classicThread.current);
       else navigate.toCompose();
     } else if (tab) showTab(tab);
+    else navigate.toPluginPanel("navigator", { subPath: navigatorSubPath(id, chosenWorkspace(id)) });
   }, [navigate, showTab]);
 
   const previous = useRef<Selection | null>(null);
@@ -419,7 +438,9 @@ function IntentTabsBar() {
     const left = previous.current;
     previous.current = selection;
     // A window that starts on a link keeps it. One that starts on BB's home returns to its tab.
-    if (left === null && !live.current.onNativePage) return;
+    // The navigator is a page of its own tab only.
+    const astray = isOurPage("navigator") && !isOurPage(`navigator/${selection}`);
+    if (left === null && !live.current.onNativePage && !astray) return;
     if (viewer?.kind === "web" && viewer.intentId === left && !document.hasFocus()) {
       const browser = getDesktopBrowser();
       browser?.setVisible({ tabId: webTabId(left, viewer.id), visible: false });
@@ -443,18 +464,33 @@ function IntentTabsBar() {
     if (id === latest.current.selected) {
       // A link can put something else on screen while the tab stays selected.
       const { activeTab: current, page: shown } = live.current;
-      const own = id === PLUS ? isOurPage("navigator") : id === CLASSIC || shown !== null || isOurPage("new-thread");
+      const own = id === CLASSIC || (current ? shown !== null || isOurPage("new-thread") : isOurPage(`navigator/${id}`));
       if (!own) show(id, current);
       return;
     }
     const tab = latest.current.snapshot?.intents.find((row) => row.id === id);
-    if (tab && !isOpenable(tab)) {
+    if (tab && !canSelect(tab)) {
       showErrorToast({ error: new Error(tab.errors[0]), fallbackMessage: "This tab can't open." });
       return;
     }
     leave();
     choose(id);
   }, [leave, choose, show]);
+
+  // One press of the plus at a time, so that the tabs stand in the order of the presses and the last is selected.
+  const adding = useRef(Promise.resolve());
+  const newIntent = useCallback(() => {
+    const mine = ++choice.current;
+    adding.current = adding.current.then(async () => {
+      const asked = ++change.current;
+      const { id, snapshot: next } = await rpc.call("newIntent");
+      if (asked === change.current) accept(next);
+      else await loadTabs();
+      if (mine !== choice.current || !latest.current.snapshot?.intents.some((tab) => tab.id === id)) return;
+      leave();
+      choose(id);
+    }).catch((error: unknown) => showErrorToast({ error, fallbackMessage: "The new tab didn't open." }));
+  }, [rpc, accept, choose, leave, loadTabs]);
 
   const place = useCallback((tab: IntentTab, to: TabPlace, before?: string | null) => {
     const current = latest.current.snapshot;
@@ -481,11 +517,47 @@ function IntentTabsBar() {
   /**
    * Open a ticket in its tab and go there, unless the person has meanwhile gone
    * elsewhere. With `stay` the thread on screen is kept: it is why the tab comes back.
+   * A ticket chosen in a New intent tab is opened in its place, so whoever is still in that tab goes along.
    */
   const open = useCallback(async (request: OpenRequest, stay = false) => {
+    const prompt = "prompt" in request ? request.prompt : undefined;
+    const awaitManager = (tab: OpenableTab, still: boolean) => {
+      const opened = choice.current;
+      rpc.call("managerThread", { ticket: tab.id }).then(
+        ({ threadId: id }) => { if (id && still) setManager({ tab, id, opened }); },
+        (error: unknown) => {
+          if (prompt) keepPrompt(tab.id, prompt);
+          showErrorToast({ error, fallbackMessage: `The manager of ${tab.name} didn't start. ${prompt
+            ? "What you wrote is in the New thread form of its tab." : "Check the thread list before you start one."}` });
+        },
+      );
+    };
     const mine = ++choice.current;
     const from = window.location.pathname;
-    const { ticket, tab, failure, created, errors, snapshot: next } = await rpc.call("openTicket", request);
+    const { instead } = request;
+    const before = latest.current.snapshot?.intents ?? [];
+    if (instead) turning.current.add(instead);
+    let answer;
+    try {
+      answer = await rpc.call("openTicket", request);
+    } catch (error) {
+      if (!instead) throw error;
+      // The answer may be lost after the work was done: then the ticket is in place of this tab.
+      await loadTabs();
+      turning.current.delete(instead);
+      const now = latest.current.snapshot;
+      const gone = now && !now.intents.some(({ id }) => id === instead);
+      const heir = gone && now.intents.find((row) => canSelect(row) && ("existing" in request
+        ? row.id === request.existing : row.place === "active" && !before.some(({ id, place }) => id === row.id && place !== "basket")));
+      const still = latest.current.selected === instead;
+      if (heir && still) choose(heir.id);
+      if (now) accept(now);
+      if (heir && isOpenable(heir)) awaitManager(heir, still);
+      if (heir) return;
+      throw error;
+    }
+    if (instead) turning.current.delete(instead);
+    const { ticket, tab, failure, created, errors, snapshot: next } = answer;
     change.current += 1;
     if (!tab || !isOpenable(tab)) {
       accept(next);
@@ -493,22 +565,19 @@ function IntentTabsBar() {
     }
     intentPages.forget(tab.id);
     saver.forget(tab.id);
-    accept(next);
-    for (const error of errors) showErrorToast({ error: new Error(error), fallbackMessage: "An agent could not be updated." });
-    const still = mine === choice.current && window.location.pathname === from;
+    const still = instead && latest.current.selected === instead ||
+      mine === choice.current && window.location.pathname === from;
     if (still) {
       leave();
       if (stay) previous.current = tab.id;
       landed.current = null;
       choose(tab.id);
     }
-    if (!created) return;
-    const opened = choice.current;
-    rpc.call("managerThread", { ticket: tab.id }).then(
-      ({ threadId: id }) => { if (id && still) setManager({ tab, id, opened }); },
-      (error: unknown) => showErrorToast({ error, fallbackMessage: `The manager of ${tab.name} didn't start. Check the thread list before you start one.` }),
-    );
-  }, [rpc, accept, choose, leave, saver]);
+    // After the choice: the New intent tab that was selected isn't in this list anymore.
+    accept(next);
+    for (const error of errors) showErrorToast({ error: new Error(error), fallbackMessage: "An agent could not be updated." });
+    if (created) awaitManager(tab, Boolean(still));
+  }, [rpc, accept, choose, leave, loadTabs, saver]);
 
   // The manager opens only where the window came to an empty form: not over a restored page,
   // and not after the person went on. Its thread can be there before that form.
@@ -588,11 +657,11 @@ function IntentTabsBar() {
           </div>
         ) : selection !== null ? (
           <>
-            <Pins tabs={tabs} selected={selection} actions={actions} />
+            <Pins tabs={tabs} selected={selection} third={third} actions={actions} />
             <div className="dit-center">
               <ActiveRow tabs={tabs} selected={selection} actions={actions} badge={(index) => intentTabCommandIds[index]
                 ? <IntentTabShortcut commandId={intentTabCommandIds[index]} held={held} onBinding={onBinding} /> : null} />
-              <PlusTab selected={selection} select={select} />
+              <PlusButton add={newIntent} />
             </div>
             <Basket tabs={tabs} actions={actions} notice={errors.length > 0 ? (
               <span role="alert" className="dit-notice dit-warning" title={errors.join("\n")} aria-label={errors.join(". ")}>⚠</span>

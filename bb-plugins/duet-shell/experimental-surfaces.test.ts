@@ -14,6 +14,7 @@ const AUDITED_EXPERIMENTAL_SURFACES = [
   "experimental_ProviderIcon",
   "experimental_ShortcutHint",
   "experimental_SourceCode",
+  "experimental_VoiceInputTextarea",
   "experimental_acpProviderBridge",
   "experimental_appOverlay",
   "experimental_bridgeOptions",
