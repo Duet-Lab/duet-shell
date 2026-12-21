@@ -93,9 +93,8 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
 /** The first message of the manager that starts with every new tab. */
 export const MANAGER = {
   agent: "IntentManager", title: "intent-manager", model: "astra", effort: "medium",
-  message: "You are the IntentManager of a new focus tab. Read the ticket's documents. If work is already under way, " +
-    "briefly remind me what we want and where we stopped. If the goal isn't clear, ask one question about it. " +
-    "Don't start on the plan, change files, or start other threads.",
+  message: "The person has just opened this ticket's tab. Read its documents. Say in a line or two what this is " +
+    "and what is alive in it now, then leave the floor to them. Don't start the work.",
 } as const;
 
 /** What to do with it is in the manager's own instructions. Everything after the first paragraph is the person's. */
