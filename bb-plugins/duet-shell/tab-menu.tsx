@@ -10,13 +10,15 @@ const MARGIN = 8;
  * viewer hides BB's browser while a menu is in the document: a website is drawn
  * over the window and would cover it.
  */
-export function TabMenu({ anchor, opener = anchor, label, align = "start", close, children }: {
+export function TabMenu({ anchor, opener = anchor, label, align = "start", dialog = false, close, children }: {
   /** What the menu hangs under. */
   anchor: HTMLElement;
   /** What gets the focus back; the anchor itself may not be focusable. */
   opener?: HTMLElement;
   label: string;
   align?: "start" | "end";
+  /** A settings popover has its own focusable controls rather than menu items. */
+  dialog?: boolean;
   close: () => void;
   children: ReactNode;
 }) {
@@ -43,8 +45,9 @@ export function TabMenu({ anchor, opener = anchor, label, align = "start", close
   const isPlaced = place !== null;
   useEffect(() => {
     if (!isPlaced) return;
-    (ref.current?.querySelector<HTMLElement>("[data-duet-menu-item]") ?? ref.current)?.focus();
-  }, [isPlaced]);
+    const first = dialog ? 'button:not([disabled]):not([tabindex="-1"])' : "[data-duet-menu-item]";
+    (ref.current?.querySelector<HTMLElement>(first) ?? ref.current)?.focus();
+  }, [isPlaced, dialog]);
 
   useEffect(() => {
     const menu = ref.current;
@@ -63,6 +66,11 @@ export function TabMenu({ anchor, opener = anchor, label, align = "start", close
   }, [anchor, opener]);
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (dialog && event.key !== "Escape") {
+      if (event.key !== "Tab") return;
+      const items = ref.current?.querySelectorAll('button:not([disabled]):not([tabindex="-1"])');
+      if (items?.length && event.target !== items[event.shiftKey ? 0 : items.length - 1]) return;
+    }
     if (event.key === "Escape" || event.key === "Tab") {
       // Escape would also send BB back from the navigator.
       event.preventDefault();
@@ -82,7 +90,7 @@ export function TabMenu({ anchor, opener = anchor, label, align = "start", close
   };
 
   return createPortal(
-    <div ref={ref} role="menu" aria-label={label} tabIndex={-1} data-duet-menu="" onKeyDown={onKeyDown}
+    <div ref={ref} role={dialog ? "dialog" : "menu"} aria-label={label} tabIndex={-1} data-duet-menu="" onKeyDown={onKeyDown}
       style={place ?? { left: 0, top: 0, visibility: "hidden" }}>
       {children}
     </div>,

@@ -4,7 +4,7 @@ import type { DuetTab, IntentTab } from "./tabs.ts";
 import { createTabsState } from "./tabs-state.ts";
 
 const duetTab = (ticket: string, change: Partial<DuetTab> = {}): DuetTab => ({
-  ticket, place: "active", sectionId: `sec_${ticket}`, name: ticket, icon: "", color: "#1f6f43", filesRoot: null,
+  ticket, place: "active", sectionId: `sec_${ticket}`, name: ticket, icon: "", color: "green", filesRoot: null,
   shelf: "work", paused: null, page: null, errors: [], ...change,
 });
 

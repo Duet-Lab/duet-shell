@@ -22,7 +22,11 @@ import { keepPrompt } from "./intent-composer";
 import { chosenWorkspace, forgetNavigatorTab } from "./navigator-store";
 import { bindNewThread } from "./new-thread-entry";
 import type { OpenRequest } from "./open-ticket";
-import { ActiveRow, Basket, NO_TICKET_COLOR, Pins, PlusButton, type BarActions } from "./tab-bar";
+import { ActiveRow, Basket, Pins, PlusButton, type BarActions } from "./tab-bar";
+import { classicPaint, readAppearance, paintFor, type Appearance } from "./wardrobe";
+import { Wardrobe } from "./wardrobe-menu";
+import { focusFrameCss, useTabLight } from "./focus-frame";
+import { wardrobeCss } from "./wardrobe-css";
 import { shellCss } from "./tab-bar-css";
 import { applyPlaces, isOpenable, movedPlaces, type IntentTab, type OpenableTab, type TabPlace } from "./tabs";
 import type { TabsSnapshot } from "./tabs-state";
@@ -171,7 +175,22 @@ const EMPTY: readonly IntentTab[] = [];
 const isOurPage = (path: string) =>
   new RegExp(`^/plugins/duet-shell/${path}(?:/|$)`).test(window.location.pathname);
 
+const APPEARANCE_KEY = "duet-shell:appearance:v1";
+
 function IntentTabsBar() {
+  const [appearance, setAppearance] = useState(() => readAppearance(readStorage(window.localStorage, APPEARANCE_KEY)));
+  const changeAppearance = (next: Appearance) => {
+    setAppearance(next);
+    writeStorage(window.localStorage, APPEARANCE_KEY, JSON.stringify(next));
+  };
+  useEffect(() => {
+    const update = (event: StorageEvent) => {
+      if (event.key === APPEARANCE_KEY) setAppearance(readAppearance(event.newValue));
+    };
+    window.addEventListener("storage", update);
+    return () => window.removeEventListener("storage", update);
+  }, []);
+  const bar = useRef<HTMLDivElement>(null);
   const navigate = useBbNavigate();
   const { threadId, experimental_pluginPanel: panel } = useBbContext();
   const { threads, status: threadsStatus } = useSidebarThreads();
@@ -273,7 +292,9 @@ function IntentTabsBar() {
   const found = tabs.find(({ id, place }) => id === selection && place !== "basket");
   const activeTab = found && isOpenable(found) ? found : null;
   const isNew = found?.isNew === true;
-  const color = selection === CLASSIC ? NO_TICKET_COLOR : isNew || activeTab ? found?.color ?? null : null;
+  const paint = selection === null ? null
+    : selection === CLASSIC ? classicPaint : paintFor(found?.color ?? null, appearance.mood);
+  useTabLight(bar, selection);
   const guest = viewer?.kind === "web" && viewer.intentId === activeTab?.id
     ? webTabId(viewer.intentId, viewer.id) : null;
 
@@ -286,9 +307,6 @@ function IntentTabsBar() {
       tab.click();
     }, hasBlockingModalOverlay);
   }, [guest, platform, modifier, bindings]);
-
-  // Preserve the source hue, but keep the full window frame muted and dark.
-  const frameColor = color ? `oklch(from ${color} 48% min(c, 0.065) h)` : null;
 
   useLayoutEffect(() => {
     publishWindowTab({ selection, tab: activeTab, isNew, duetReady: status?.state === "ready" });
@@ -642,9 +660,11 @@ function IntentTabsBar() {
   return (
     <>
       {activeTab && <ArchivedThreadFallback fallBack={fallBack} />}
-      <style>{shellCss(mac, fullScreen, frameColor)}</style>
+      <style>{shellCss(mac, fullScreen)}</style>
+      <style>{wardrobeCss}</style>
+      {paint && <style>{focusFrameCss(paint)}</style>}
       <style>{ready ? otherSectionsCss(tabs, activeId) : ""}</style>
-      <div data-duet-intent-tabs-bar="" data-mac={mac ? "" : undefined}>
+      <div ref={bar} data-duet-intent-tabs-bar="" data-mood={appearance.mood} data-numbers={appearance.numbers} data-mac={mac ? "" : undefined}>
         {unavailable ? (
           <div className="dit-offline" role="alert">
             <span className="dit-offline-dot" aria-hidden="true" />
@@ -657,15 +677,18 @@ function IntentTabsBar() {
           </div>
         ) : selection !== null ? (
           <>
-            <Pins tabs={tabs} selected={selection} third={third} actions={actions} />
+            <Pins mood={appearance.mood} tabs={tabs} selected={selection} third={third} actions={actions} />
             <div className="dit-center">
-              <ActiveRow tabs={tabs} selected={selection} actions={actions} badge={(index) => intentTabCommandIds[index]
+              <ActiveRow mood={appearance.mood} tabs={tabs} selected={selection} actions={actions} badge={(index) => intentTabCommandIds[index]
                 ? <IntentTabShortcut commandId={intentTabCommandIds[index]} held={held} onBinding={onBinding} /> : null} />
               <PlusButton add={newIntent} />
             </div>
-            <Basket tabs={tabs} actions={actions} notice={errors.length > 0 ? (
-              <span role="alert" className="dit-notice dit-warning" title={errors.join("\n")} aria-label={errors.join(". ")}>⚠</span>
-            ) : null} />
+            <div className="dit-side dit-end">
+              <Basket tabs={tabs} actions={actions} notice={errors.length > 0 ? (
+                <span role="alert" className="dit-notice dit-warning" title={errors.join("\n")} aria-label={errors.join(". ")}>⚠</span>
+              ) : null} />
+              <Wardrobe appearance={appearance} change={changeAppearance} />
+            </div>
           </>
         ) : null}
       </div>

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import { TabMenu, TabMenuItem } from "./tab-menu";
+import { classicPaint, paintFor, type Mood, type Paint } from "./wardrobe";
 import type { IntentTab } from "./tabs";
 import {
   activeTabs, CLASSIC, dropIndex, makeRoom, neighborAfter, pausedAgo, pinnedTabs, visiblePins,
@@ -9,8 +10,6 @@ import {
 
 const DRAG_THRESHOLD_PX = 4;
 export const CLASSIC_NAME = "Classic BB";
-/** Classic BB has no file in Duet, and so no color of its own. */
-export const NO_TICKET_COLOR = "#606060";
 
 export interface BarActions {
   select(id: Selection): void;
@@ -41,8 +40,9 @@ const Cross = () => (
   </svg>
 );
 
-const tabColor = (color: string | null): CSSProperties & Record<"--dit-tab-color", string | undefined> =>
-  ({ "--dit-tab-color": color ?? undefined });
+function tabColor(paint: Paint): CSSProperties {
+  return { "--dit-tab-color": paint.tab, "--dit-tab-text": paint.text } as CSSProperties;
+}
 
 const hint = (tab: IntentTab, ...more: string[]) => [tab.isNew || tab.name === tab.id ? tab.name : `${tab.id} ${tab.name}`, ...tab.errors, ...more].join("\n");
 
@@ -62,7 +62,8 @@ function useTabMenu(label: string, run: (tab: IntentTab) => void) {
   };
 }
 
-export function Pins({ tabs, selected, third, actions }: {
+export function Pins({ tabs, selected, third, actions, mood }: {
+  mood: Mood;
   tabs: readonly IntentTab[];
   selected: Selection;
   /** What has the third place. */
@@ -73,13 +74,14 @@ export function Pins({ tabs, selected, third, actions }: {
   const [open, setOpen] = useState(false);
   const { onContextMenu, menu } = useTabMenu("Unpin", actions.unpin);
   const choose = (id: Selection) => { setOpen(false); actions.select(id); };
-  // Icons are quiet until one is selected: then it is a tab like any other, only without a name.
-  const pin = (id: string, emoji: ReactNode, title: string, color: string | null, extra: object = {}) => {
+  // Only the highlight changes shape. The icon and its hit target stay fixed.
+  const pin = (id: string, emoji: ReactNode, title: string, paint: Paint, extra: object = {}) => {
     const on = id === selected;
     return (
-      <button key={id} type="button" className={on ? "dit-pin dit-tab" : "dit-pin"} title={title} aria-label={title} style={tabColor(color)}
-        aria-pressed={on} data-selected={on ? "" : undefined} data-active={on ? "" : undefined} data-tinted={on && color ? "" : undefined} {...extra}>
-        {emoji}
+      <button key={id} type="button" className={on ? "dit-pin dit-slot dit-tab" : "dit-pin dit-slot"} title={title} aria-label={title}
+        style={tabColor(paint)} data-classic={id === CLASSIC ? "" : undefined}
+        aria-pressed={on} data-selected={on ? "" : undefined} data-active={on ? "" : undefined} data-tinted={on ? "" : undefined} {...extra}>
+        <span data-pin-icon="">{emoji}</span>
         {on && id !== CLASSIC ? <span className="dit-ticket">{id}</span> : null}
       </button>
     );
@@ -90,11 +92,11 @@ export function Pins({ tabs, selected, third, actions }: {
         aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon name="ChevronDown" className="size-4" aria-hidden="true" />
       </button>
-      {visiblePins(tabs, third).map((tab) => pin(tab.id, <>{tab.emoji}{problem(tab)}</>, hint(tab), tab.color, {
+      {visiblePins(tabs, third).map((tab) => pin(tab.id, <>{tab.emoji}{problem(tab)}</>, hint(tab), paintFor(tab.color, mood), {
         onClick: () => actions.select(tab.id), onContextMenu: onContextMenu(tab),
         onDoubleClick: () => { if (tab.id === selected) actions.newThread(tab); },
       }))}
-      {third === CLASSIC && pin(CLASSIC, <Icon name="Home" className="size-4" aria-hidden="true" />, CLASSIC_NAME, NO_TICKET_COLOR, {
+      {third === CLASSIC && pin(CLASSIC, <Icon name="Home" className="size-4" aria-hidden="true" />, CLASSIC_NAME, classicPaint, {
         onClick: () => actions.select(CLASSIC),
       })}
       {menu}
@@ -117,7 +119,8 @@ export function Pins({ tabs, selected, third, actions }: {
 
 interface Drag { id: string; from: number; to: number; shift: number; boxes: Box[] }
 
-export function ActiveRow({ tabs, selected, actions, badge }: {
+export function ActiveRow({ tabs, selected, actions, badge, mood }: {
+  mood: Mood;
   tabs: readonly IntentTab[];
   selected: Selection;
   actions: BarActions;
@@ -184,7 +187,7 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
       {active.map((tab, index) => {
         const isActive = tab.id === selected;
         const style: CSSProperties = {
-          ...tabColor(tab.color),
+          ...tabColor(paintFor(tab.color, mood)),
           transform: drag ? `translateX(${index === drag.from ? drag.shift : makeRoom(drag.boxes, drag.from, drag.to, index)}px)` : undefined,
         };
         const [away, awayHint, awayIcon] = tab.isNew ? ["Close", "Close", <Cross />]
@@ -192,7 +195,7 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
             : ["Pause", "Pause: put the tab in the Basket", <PauseBars />];
         return (
           <div key={tab.id} role="presentation" className="dit-tab" style={style} title={hint(tab, ...(isActive && !tab.isNew ? ["Double-click for a new thread"] : []))}
-            data-active={isActive ? "" : undefined} data-tinted={tab.color ? "" : undefined}
+            data-active={isActive ? "" : undefined} data-tinted=""
             data-dragged={drag?.id === tab.id ? "" : undefined} data-closed={tab.sectionId === null && !tab.isNew ? "" : undefined}
             data-no-sep={isActive || active[index + 1]?.id === selected || index === active.length - 1 ? "" : undefined}
             onPointerDown={onPointerDown(tab)} onPointerMove={onPointerMove}
@@ -205,10 +208,12 @@ export function ActiveRow({ tabs, selected, actions, badge }: {
               onClick={() => { if (!suppressClick.current) actions.select(tab.id); }}
               onDoubleClick={() => { if (isActive) actions.newThread(tab); }}>
               <span className="dit-emoji" aria-hidden="true">{tab.emoji}</span>
-              <span className="dit-name">{tab.name}</span>
+              <span className="dit-caption">
+                <span className="dit-name">{tab.name}</span>
+                {isActive && !tab.isNew ? <span className="dit-ticket">{tab.id}</span> : null}
+              </span>
               {problem(tab)}
               {badge(index)}
-              {isActive && !tab.isNew ? <span className="dit-ticket">{tab.id}</span> : null}
             </button>
             <button type="button" className="dit-away" aria-label={`${away} ${tab.name}`}
               title={awayHint}
@@ -237,7 +242,7 @@ const BasketIcon = () => (
   </svg>
 );
 
-/** At the far right of the window, like the button at the end of Chrome's tab strip. `notice` stands before it. */
+/** The containing group also holds the Wardrobe. */
 export function Basket({ tabs, actions, notice }: { tabs: readonly IntentTab[]; actions: BarActions; notice?: ReactNode }) {
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -255,7 +260,7 @@ export function Basket({ tabs, actions, notice }: { tabs: readonly IntentTab[]; 
     </TabMenuItem>
   );
   return (
-    <div className="dit-side dit-end">
+    <>
       {notice}
       <button ref={button} type="button" className="dit-basket" aria-haspopup="menu" aria-expanded={open}
         aria-label={`Basket, ${paused.length} paused`} onClick={() => { setArchive(false); setOpen(!open); }}>
@@ -277,6 +282,6 @@ export function Basket({ tabs, actions, notice }: { tabs: readonly IntentTab[]; 
           </div>
         </TabMenu>
       )}
-    </div>
+    </>
   );
 }

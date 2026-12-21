@@ -3,13 +3,13 @@
 
 export const BAR_HEIGHT = 40;
 export const MIN_WIDTH_PX = 640;
+export const RESTING_TAB_TINT = 0.25;
 const FRAME_INK = "#f7f7f8";
 const BASKET_BLUE = "#3b78e7";
 
 export function shellCss(
   mac: boolean,
   fullScreen: boolean,
-  activeColor: string | null,
 ): string {
   const h = `${BAR_HEIGHT}px`;
   // A Mac draws the window controls over the page, on the left.
@@ -19,45 +19,7 @@ export function shellCss(
       ? "0px"
       : "calc(var(--bb-macos-traffic-light-reserve, 89px) - 10px)";
 
-  const windowFrameCss = activeColor
-    ? `
-body.bb-app-shell [data-framed] {
-  background-color: ${activeColor} !important;
-  background-image: none !important;
-}
-/* Only the window controls sit on the frame. Keep the cards on BB's theme. */
-body.bb-app-shell:has([data-framed]) [data-testid="app-window-title-bar"],
-body.bb-app-shell [data-framed] :is(
-  [data-testid="app-page-header-content-row"][class~="h-(--bb-window-title-bar-height)"],
-  [data-testid="thread-secondary-panel-top-chrome"][class~="h-(--bb-window-title-bar-height)"],
-  [data-sidebar-navigation-placement="rail"],
-  [data-testid="nav-rail-sidebar-body"] + .col-start-1
-) {
-  --foreground: ${FRAME_INK};
-  --sidebar-foreground: var(--foreground);
-  --muted-foreground: color-mix(in srgb, var(--foreground) 85%, transparent);
-  --subtle-foreground: var(--muted-foreground);
-  --state-hover: color-mix(in srgb, var(--foreground) 14%, transparent);
-  --state-active: color-mix(in srgb, var(--foreground) 22%, transparent);
-  color: var(--foreground);
-}
-/* The sidebar divider must stop below the ticket, not run through it. */
-body.bb-app-shell [data-framed] [class~="after:h-(--bb-window-title-bar-height)"]::after {
-  background: transparent;
-}
-body:not(:has([data-framed])) [data-duet-intent-tabs-bar]:has(.dit-tab[data-tinted][data-active])::before {
-  content: "";
-  position: absolute;
-  inset: 100% 0 auto;
-  height: 11px;
-  background: ${activeColor};
-  pointer-events: none;
-}
-`
-    : "";
-
   return `
-${windowFrameCss}
 @media (min-width: ${MIN_WIDTH_PX}px) {
   body.bb-app-shell #root {
     --bb-shell-height: calc(100dvh - ${h}) !important;
@@ -69,6 +31,8 @@ ${windowFrameCss}
   [data-duet-intent-tabs-bar] { display: none !important; }
 }
 [data-duet-intent-tabs-bar] {
+  --dit-tab-height: 32px;
+  --dit-inset: 4px;
   --dit-bar: var(--surface-recessed-solid, var(--muted));
   --dit-active: var(--background);
   --dit-active-tint: transparent;
@@ -129,7 +93,6 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
   padding: 0 4px 0 ${leftInset};
 }
 [data-duet-intent-tabs-bar] .dit-end { justify-content: flex-end; padding: 0 8px 0 4px; }
@@ -239,7 +202,11 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 @media (max-width: 820px) {
   [data-duet-intent-tabs-bar] .dit-basket-name { display: none; }
 }
+/* A menu hangs over BB's title bar, where the system drags the window whatever
+   the z-index. Without no-drag it would take the clicks meant for the items. */
 [data-duet-menu] {
+  app-region: no-drag;
+  -webkit-app-region: no-drag;
   position: fixed;
   z-index: 60;
   min-width: 220px;
@@ -297,12 +264,11 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 }
 .dit-paused-thread button { flex: none; height: 28px; padding: 0 12px; border: 0; border-radius: 7px; background: var(--primary); color: var(--primary-foreground); font: inherit; cursor: pointer; }
 [data-duet-intent-tabs-bar] .dit-tab {
-  --dit-inactive: color-mix(in srgb, var(--dit-tab-color) 24%, var(--dit-bar));
   position: relative;
   /* Enough for the icon and a few letters. */
-  min-width: 84px;
+  min-width: 74px;
   flex: 0 1 auto;
-  height: 32px;
+  height: var(--dit-tab-height);
   display: inline-flex;
   align-items: center;
   padding: 0;
@@ -330,29 +296,30 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 [data-duet-intent-tabs-bar] .dit-tab[data-no-sep]::after {
   display: none;
 }
+/* A pin carries half as much color as a named tab. Hover doubles both.
+   Changing the tint never changes the hit target or the selected tab. */
+[data-duet-intent-tabs-bar] :is(.dit-slot, .dit-tab):not([data-active]) {
+  --dit-tint: ${RESTING_TAB_TINT * 100}%;
+}
+@media (hover: hover) {
+  [data-duet-intent-tabs-bar] :is(.dit-slot, .dit-tab):not([data-active]):hover {
+    --dit-tint: ${RESTING_TAB_TINT * 200}%;
+  }
+}
 [data-duet-intent-tabs-bar] .dit-tab:not([data-active])::before {
   content: "";
   position: absolute;
-  inset: 4px 4px 5px 4px;
+  inset: var(--dit-inset);
   border-radius: 7px;
-  background: transparent;
+  background: color-mix(in srgb, var(--dit-tab-color) var(--dit-tint), var(--dit-bar));
   pointer-events: none;
   transition: background-color 120ms ease;
 }
-[data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active])::before {
-  background: var(--dit-inactive);
-}
-[data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active]) {
+[data-duet-intent-tabs-bar] .dit-tab:not([data-active]) {
   color: var(--dit-ink);
 }
-[data-duet-intent-tabs-bar] .dit-tab:not([data-active]):hover {
-  color: var(--dit-ink);
-}
-[data-duet-intent-tabs-bar] .dit-tab:not([data-active]):hover::before {
-  background: var(--dit-hover);
-}
-[data-duet-intent-tabs-bar] .dit-tab[data-tinted]:not([data-active]):hover::before {
-  background: color-mix(in srgb, var(--dit-tab-color) 40%, var(--dit-bar));
+html:not(.dark) [data-duet-intent-tabs-bar][data-mood="ink"] .dit-tab:not([data-active]) {
+  color: black;
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-active] {
   background: linear-gradient(var(--dit-active-tint), var(--dit-active-tint)), var(--dit-active);
@@ -362,16 +329,46 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   z-index: 1;
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted][data-active] {
-  --dit-frame: ${activeColor ?? "var(--dit-active)"};
+  --dit-frame: var(--dit-tab-color);
   background: var(--dit-frame);
-  color: ${FRAME_INK};
+  color: var(--dit-tab-text, ${FRAME_INK});
 }
-[data-duet-intent-tabs-bar] .dit-pin.dit-tab {
+/* Every pin, including Classic BB, becomes a narrow tab when selected.
+   A square slot with the same inset as a regular tab keeps both gaps equal. */
+[data-duet-intent-tabs-bar] .dit-slot.dit-pin {
   align-self: flex-end;
-  min-width: 44px;
   justify-content: center;
+  width: var(--dit-tab-height);
+  min-width: var(--dit-tab-height);
+  height: var(--dit-tab-height);
+  padding: 0;
+  font-weight: 500;
 }
-[data-duet-intent-tabs-bar] .dit-pin.dit-tab { font-size: 15px; }
+[data-duet-intent-tabs-bar] [data-pin-icon] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(100% - 2 * var(--dit-inset));
+  aspect-ratio: 1;
+  border-radius: 7px;
+}
+[data-duet-intent-tabs-bar] .dit-slot:not([data-selected]) { background: transparent; }
+[data-duet-intent-tabs-bar] .dit-slot:not([data-selected]) [data-pin-icon] {
+  background: color-mix(in srgb, var(--dit-tab-color, var(--dit-muted)) calc(var(--dit-tint) / 2), var(--dit-bar));
+  transition: background-color 120ms ease;
+}
+[data-duet-intent-tabs-bar][data-mood="joy"] .dit-slot:not([data-selected]) [data-pin-icon] {
+  border-radius: 50%;
+}
+[data-duet-intent-tabs-bar] .dit-slot .dit-warning {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+}
+[data-duet-intent-tabs-bar][data-mood="joy"] .dit-tab[data-active] {
+  border-radius: 16px 16px 0 0;
+}
+
 /* Chrome-style flared bottom corners matching top-tabs. */
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::before,
 [data-duet-intent-tabs-bar] .dit-tab[data-active]::after {
@@ -414,11 +411,20 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   opacity: 1;
   pointer-events: none;
 }
-[data-duet-intent-tabs-bar] .dit-emoji {
+[data-duet-intent-tabs-bar] .dit-emoji,
+[data-duet-intent-tabs-bar] [data-pin-icon] {
   position: relative;
   flex: none;
   font-size: 13px;
   line-height: 1;
+}
+[data-duet-intent-tabs-bar] .dit-caption {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  display: flex;
+  align-items: center;
 }
 [data-duet-intent-tabs-bar] .dit-name {
   position: relative;
@@ -433,18 +439,24 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
   /* Paint over the frame without changing BB's layout or hit targets. */
   position: absolute;
   top: 100%;
-  right: 11px;
+  left: 0;
   translate: 0 -6px;
-  padding: 0 1px;
+  white-space: nowrap;
   font: 400 8px/9px Menlo, Consolas, "Liberation Mono", monospace;
   color: var(--dit-ink);
   background: var(--dit-bar);
   pointer-events: none;
 }
 [data-duet-intent-tabs-bar] .dit-tab[data-tinted] .dit-ticket {
-  background: color-mix(in srgb, var(--dit-inactive) 50%, var(--dit-frame));
+  background: var(--dit-frame);
+  color: var(--dit-tab-text, white);
 }
-[data-duet-intent-tabs-bar] .dit-pin .dit-ticket { right: auto; left: 50%; translate: -50% -6px; }
+[data-duet-intent-tabs-bar][data-numbers="false"] .dit-ticket { display: none; }
+[data-duet-intent-tabs-bar] .dit-pin .dit-ticket {
+  left: 50%;
+  translate: -50% -6px;
+  font-variant-numeric: tabular-nums;
+}
 [data-duet-intent-tabs-bar] .dit-offline {
   grid-column: 1 / -1;
   min-width: 0;

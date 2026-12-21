@@ -15,6 +15,7 @@ export interface DuetTab {
   sectionId: string | null;
   name: string | null;
   icon: string | null;
+  /** A named hue. The local appearance supplies the paint. */
   color: string | null;
   filesRoot: { address: string; path: string } | null;
   shelf: "work" | "backlog" | "archive" | null;
@@ -47,8 +48,6 @@ export interface IntentTab {
 /** A tab that has its BB section. Only such a tab shows threads. */
 export type OpenableTab = IntentTab & { sectionId: string };
 
-const SAFE_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-
 // Duet ticket numbers, never free-form text from writable thread metadata.
 export function focusTicket(value: unknown): string | undefined {
   if (typeof value !== "string" || !/^@?[A-Z]{3}[A-Z0-9][0-9]{2}$/.test(value)) return;
@@ -66,7 +65,7 @@ export function toIntentTab(tab: DuetTab): IntentTab {
     sectionId: tab.sectionId,
     name: tab.ticket === null ? NEW_INTENT.name : tab.name || id,
     emoji: tab.ticket === null ? NEW_INTENT.emoji : tab.icon ?? "",
-    color: tab.color && SAFE_COLOR_RE.test(tab.color) ? tab.color : null,
+    color: typeof tab.color === "string" ? tab.color : null,
     path: tab.filesRoot?.address ?? null,
     root: tab.filesRoot?.path ?? null,
     archived: tab.shelf === "archive",
