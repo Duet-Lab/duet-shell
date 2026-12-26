@@ -34,7 +34,7 @@ function fixture() {
       ],
     ]),
     intents: ["LABX01", "LABX02"].map((id, i): IntentTab => ({
-      id, sectionId: "section-" + i, place: "active", emoji: "", name: "Name", path: null, root: null, color: null,
+      id, sectionId: "section-" + i, place: "active", emoji: "", name: "Name", open: [], color: null,
       archived: false, paused: null, page: null, errors: [],
     })),
     afterPreparation: () => {},

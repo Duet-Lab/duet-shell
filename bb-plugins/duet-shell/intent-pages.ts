@@ -6,8 +6,11 @@ type Thread = Pick<PluginSidebarThread, "id" | "sectionId" | "parentThreadId" | 
 type DatedThread = Thread & Pick<PluginSidebarThread, "latestAttentionAt">;
 
 export type ViewerPage =
-  /** `root` is the alpha address of the Project Files folder it was opened from. */
-  | { kind: "file"; intentId: string; path: string; root: string | null }
+  /**
+   * A document or a folder by the alpha path the person reached it with; empty for the map of
+   * the tab's folders. `canonical` is the one address of the same file, known once it is read.
+   */
+  | { kind: "file"; intentId: string; address: string; canonical?: string }
   | { kind: "web"; intentId: string; id: string; url: string; scroll?: number; touched?: boolean };
 
 export type Page = ViewerPage | { kind: "thread"; id: string };
@@ -46,7 +49,7 @@ export function webAddress(value: string): string | null {
 /** What Duet keeps of a page, or null for one that can't be reopened elsewhere. */
 export function toSavedPage(page: Page): SavedPage | null {
   if (page.kind === "thread") return { thread: page.id };
-  if (page.kind === "file") return page.root && page.path ? { file: `${page.root}/${page.path}` } : null;
+  if (page.kind === "file") return page.address ? { file: page.address } : null;
   const address = webAddress(page.url);
   if (!address) return null;
   const { username, password } = new URL(address);
@@ -54,15 +57,12 @@ export function toSavedPage(page: Page): SavedPage | null {
   return page.scroll === undefined ? { url: address } : { url: address, scroll: Math.round(page.scroll) };
 }
 
-/** A saved page in this tab. A document outside its Project Files opens the folder itself. */
+/** A saved page in this tab. */
 export function fromSavedPage(
-  tab: Pick<OpenableTab, "id" | "path">, saved: SavedPage, siteOf: (url: string) => string | undefined = () => undefined,
+  tab: Pick<OpenableTab, "id">, saved: SavedPage, siteOf: (url: string) => string | undefined = () => undefined,
 ): Page {
   if ("thread" in saved) return { kind: "thread", id: saved.thread };
-  if ("file" in saved) {
-    const inside = tab.path !== null && saved.file.startsWith(tab.path + "/");
-    return { kind: "file", intentId: tab.id, path: inside ? saved.file.slice(tab.path!.length + 1) : "", root: tab.path };
-  }
+  if ("file" in saved) return { kind: "file", intentId: tab.id, address: saved.file };
   return { kind: "web", intentId: tab.id, id: siteOf(saved.url) ?? SAVED_SITE, url: saved.url, scroll: saved.scroll };
 }
 
@@ -72,24 +72,24 @@ export function fromSavedPage(
  * saved with the ticket: someone may have read further in another window.
  */
 export function createIntentPages(siteOf?: (url: string) => string | undefined) {
-  const pages = new Map<string, { sectionId: string; root: string | null; page: Page }>();
+  const pages = new Map<string, { sectionId: string; page: Page }>();
 
-  function get(tab: Pick<OpenableTab, "id" | "sectionId" | "path">) {
+  function get(tab: Pick<OpenableTab, "id" | "sectionId">) {
     const saved = pages.get(tab.id);
-    if (!saved || saved.sectionId !== tab.sectionId || saved.root !== tab.path) return;
+    if (!saved || saved.sectionId !== tab.sectionId) return;
     return saved.page;
   }
 
   function usable(tab: OpenableTab, page: Page | undefined, threads: readonly Thread[]): page is Page {
     if (!page) return false;
     if (page.kind === "thread") return inSection(threads, page.id, tab.sectionId);
-    return page.kind === "file" ? tab.path !== null : webAddress(page.url) !== null;
+    return page.kind === "file" || webAddress(page.url) !== null;
   }
 
   return {
     get,
     remember(tab: OpenableTab, page: Page) {
-      pages.set(tab.id, { sectionId: tab.sectionId, root: tab.path, page });
+      pages.set(tab.id, { sectionId: tab.sectionId, page });
     },
     /** The page to show, and where it comes from. Without a usable one, the tab's freshest thread. */
     restore(tab: OpenableTab, threads: readonly DatedThread[]): { page: Page; from: "window" | "ticket" | "fallback" } | undefined {
@@ -106,17 +106,12 @@ export function createIntentPages(siteOf?: (url: string) => string | undefined) 
   };
 }
 
-/**
- * The page on screen, if it belongs to the tab. A route of the previous tab doesn't,
- * and neither does a document of the folder the tab showed before its ticket changed:
- * the same name in the new folder is another document.
- */
+/** The page on screen, if it belongs to the tab. A route of the previous tab doesn't. */
 export function currentPage(
   tab: OpenableTab, threadId: string | null, viewer: ViewerPage | null, threads: readonly Thread[],
 ): Page | null {
   if (threadId) return inSection(threads, threadId, tab.sectionId) ? { kind: "thread", id: threadId } : null;
-  if (viewer?.intentId !== tab.id || (viewer.kind === "file" && viewer.root !== tab.path)) return null;
-  return viewer;
+  return viewer?.intentId === tab.id ? viewer : null;
 }
 
 /**

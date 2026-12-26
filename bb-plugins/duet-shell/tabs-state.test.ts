@@ -4,7 +4,7 @@ import type { DuetTab, IntentTab } from "./tabs.ts";
 import { createTabsState } from "./tabs-state.ts";
 
 const duetTab = (ticket: string, change: Partial<DuetTab> = {}): DuetTab => ({
-  ticket, place: "active", sectionId: `sec_${ticket}`, name: ticket, icon: "", color: "green", filesRoot: null,
+  ticket, place: "active", sectionId: `sec_${ticket}`, name: ticket, icon: "", color: "green",
   shelf: "work", paused: null, page: null, errors: [], ...change,
 });
 
@@ -52,6 +52,25 @@ test("without an answer the bar stays and says so; without Duet there is no bar"
   Object.assign(server, { running: true, broken: false });
   await state.refresh();
   deepStrictEqual([state.snapshot.duetStatus.state, state.snapshot.errors, ids().length], ["ready", [], 2]);
+});
+
+test("an answer from before a page was kept open doesn't close it, and a window hears of it", async () => {
+  const { server, state, changes } = fixture();
+  await state.refresh();
+  const open = [{ file: "@Lab/a.md" }];
+  let release = () => {};
+  server.gate = new Promise((resolve) => { release = resolve; });
+  const late = state.refresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  const before = changes();
+  state.opened("A", open);
+  deepStrictEqual([state.snapshot.intents.find(({ id }) => id === "A")?.open, changes()], [open, before + 1]);
+  server.tabs = server.tabs.map((tab) => tab.ticket === "A" ? { ...tab, open } : tab);
+  release();
+  await late;
+  deepStrictEqual(state.snapshot.intents.find(({ id }) => id === "A")?.open, open);
+  // An answer of a Duet that doesn't keep pages open yet has no list.
+  deepStrictEqual(state.snapshot.intents.find(({ id }) => id === "B")?.open, []);
 });
 
 test("an answer from before a move doesn't undo it", async () => {

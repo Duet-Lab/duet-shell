@@ -8,7 +8,7 @@ type Row = ThreadRow & { archived?: boolean };
 
 function fixture(rows: Row[], metadata: Record<string, Record<string, string>> = {}) {
   const tab = (id: string, sectionId: string | null): IntentTab => ({
-    id, place: "active", sectionId, name: id, emoji: "", color: null, path: null, root: null,
+    id, place: "active", sectionId, name: id, emoji: "", color: null, open: [],
     archived: false, paused: null, page: null, errors: [],
   });
   const state = { tabs: [tab("LABX01", "sun"), { ...tab("LABX02", "moon"), place: "basket" }, tab("LABX03", null)] as IntentTab[] };

@@ -4,7 +4,7 @@ import { firstMessage, MANAGER, openTicket, type OpenRequest } from "./open-tick
 import { toIntentTab, type DuetTab } from "./tabs.ts";
 
 const tab = (ticket: string): DuetTab => ({
-  ticket, place: "active", sectionId: "sec_new", name: "Garden", icon: "", color: null, filesRoot: null,
+  ticket, place: "active", sectionId: "sec_new", name: "Garden", icon: "", color: null,
   shelf: "work", paused: null, page: null, errors: [],
 });
 

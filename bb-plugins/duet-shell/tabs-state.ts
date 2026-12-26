@@ -1,6 +1,6 @@
 import { callDuet, DuetError } from "./duet-api.ts";
 import type { DuetAvailability, DuetStatusWire } from "./duet-connection.ts";
-import { applyPlaces, toIntentTab, type DuetTab, type IntentTab } from "./tabs.ts";
+import { applyPlaces, toIntentTab, type DuetTab, type IntentTab, type OpenPage } from "./tabs.ts";
 
 const TABS_TIMEOUT_MS = 10_000;
 
@@ -75,6 +75,12 @@ export function createTabsState({ probe, sections, fetchImpl, changed }: {
     moved(places: { pinned: string[]; active: string[] }): TabsSnapshot {
       moves += 1;
       publish({ ...snapshot, intents: applyPlaces(snapshot.intents, places) });
+      return snapshot;
+    },
+    /** The answer of Duet to keeping a page open or closing it. */
+    opened(ticket: string, open: readonly OpenPage[]): TabsSnapshot {
+      moves += 1;
+      publish({ ...snapshot, intents: snapshot.intents.map((tab) => tab.id === ticket ? { ...tab, open } : tab) });
       return snapshot;
     },
     /**

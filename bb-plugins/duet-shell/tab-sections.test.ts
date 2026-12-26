@@ -4,7 +4,7 @@ import { tabSections } from "./tab-sections.ts";
 import type { OpenableTab } from "./tabs.ts";
 
 const tab = (id: string, change: Partial<OpenableTab> = {}): OpenableTab => ({
-  id, place: "active", sectionId: `sec_${id}`, name: id, emoji: "", color: null, path: "@Studio", root: "/studio",
+  id, place: "active", sectionId: `sec_${id}`, name: id, emoji: "", color: null, open: [],
   archived: false, paused: null, page: null, errors: [], ...change,
 });
 

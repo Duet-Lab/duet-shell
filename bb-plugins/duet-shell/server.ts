@@ -2,9 +2,11 @@ import { agentProjects, agentWorkspace, deployAgent, listAgents } from "./agent-
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, spawnThread } from "./duet-spawn";
-import { locate, parseAlphaAddress, type Location } from "./alpha-links";
+import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, extname, join, sep } from "node:path";
+import type { Stats } from "node:fs";
+import { extname, relative } from "node:path";
+import { addressName, childAddress, compareEntries, isAddress, isHiddenName } from "./addresses";
 import {
   defineRpcContract,
   PluginCliError,
@@ -18,7 +20,7 @@ import { modelCatalog } from "./model-catalog";
 import { firstMessage, MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
 import { tabSections } from "./tab-sections";
 import { createTabSelection } from "./tab-selection";
-import { tabForTicket, threadDestination, type DuetTab, type SavedPage, type TabPlace } from "./tabs";
+import { tabForTicket, threadDestination, type DuetTab, type OpenPage, type SavedPage, type TabPlace } from "./tabs";
 import { createTabsState, type TabsSnapshot } from "./tabs-state";
 import { threadTickets } from "./thread-ticket";
 import { resolveProjectEntry } from "./project-entry";
@@ -26,9 +28,7 @@ import type { NavigatorBoard, NavigatorWorkspace } from "./navigator-api";
 
 export const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
-const IGNORED_NAMES = new Set([".DS_Store"]);
-// Duet writes the last page of a tab here. It must not wake the file tree.
-const PAGES_FILE = "bb-open-pages.yaml";
+const NOTEPAD_FILE = "Notepad.md";
 const WATCH_POLL_INTERVAL_MS = 2_000;
 const OPEN_FILE_WATCH_TTL_MS = 10 * 60_000;
 const MAX_OPEN_WATCHED_FILES = 32;
@@ -47,13 +47,17 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".ico": "image/x-icon",
 };
 
-export interface WorkspaceEntry {
+/** A row of a folder: where a click goes, and the one address of the same thing for copying and keeping open. */
+export interface AddressEntry {
   name: string;
-  /** Workspace-relative POSIX path, e.g. "intents/Intent1.yaml". */
-  path: string;
   kind: "directory" | "file";
+  /** The alpha path the person reaches it with, through the folder on screen. */
+  address: string;
+  /** Its one address, whichever way it was reached. */
+  canonical: string;
 }
 
+/** `path` is the alpha path the file was asked for with. */
 export type WorkspaceFileResult =
   | {
       kind: "text";
@@ -76,6 +80,27 @@ export type WorkspaceFileResult =
       size: number;
     };
 
+/** What an alpha path opens: a folder with its rows, or a file. */
+export type AddressResult =
+  | { kind: "directory"; path: string; canonical: string; entries: AddressEntry[] }
+  | (WorkspaceFileResult & { canonical: string });
+
+/** A folder of a focus ticket, for the map of the explorer. */
+export interface FocusFolder {
+  address: string;
+  path: string;
+  kind: "ticket" | "worktree" | "workspace" | "product" | "reference";
+  exists: boolean;
+}
+
+/** A row of the sidebar as the disk has it now. */
+export interface OpenRow {
+  address: string;
+  kind: "file" | "directory" | "missing";
+  /** Why a missing row is missing. */
+  reason?: string;
+}
+
 // Hand-written StandardSchemaV1 validators keep runtime dependencies at zero.
 function schema<T>(
   accepts: (value: unknown) => boolean,
@@ -95,16 +120,19 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type ProjectFileRequest = { path: string; intentId: string };
+type AddressRequest = { intentId: string; address: string };
 
-function isProjectFileRequest(value: unknown): value is ProjectFileRequest {
+function isAddressRequest(value: unknown): value is AddressRequest {
   return (
     isObjectRecord(value) &&
-    typeof value.path === "string" &&
+    typeof value.address === "string" &&
     typeof value.intentId === "string" &&
     value.intentId.length > 0
   );
 }
+
+const isIntentRequest = (value: unknown): value is { intentId: string } =>
+  isObjectRecord(value) && typeof value.intentId === "string" && value.intentId.length > 0;
 
 export const rpcContract = defineRpcContract({
   listAgents: {
@@ -142,54 +170,57 @@ export const rpcContract = defineRpcContract({
       "Expected agent target",
     ),
   },
+  /** A link in a document: a file to show beside it, or a folder to open in the main area. */
   alphaTarget: {
-    input: schema<{ intentId: string; address: string }>(
-      (v) =>
-        isObjectRecord(v) &&
-        typeof v.intentId === "string" &&
-        !!v.intentId &&
-        typeof v.address === "string",
-      "Expected intent and address",
-    ),
+    input: schema<AddressRequest>(isAddressRequest, "Expected intent and address"),
     output: schema<{
       target: { kind: "host"; hostId: string; path: string };
       location: Location | null;
-    }>(
-      (v) =>
-        isObjectRecord(v) &&
-        isObjectRecord(v.target) &&
-        v.target.kind === "host" &&
-        typeof v.target.hostId === "string" &&
-        typeof v.target.path === "string",
-      "Expected file target",
+    } | { folder: string }>(
+      (v) => isObjectRecord(v) && (typeof v.folder === "string" || isObjectRecord(v.target)),
+      "Expected a file target or a folder",
     ),
   },
-  listDirectory: {
-    input: schema<ProjectFileRequest>(
-      isProjectFileRequest,
-      "Expected { path: string, intentId: non-empty string }",
+  /** Which of the addresses found in a document lead somewhere. */
+  knownAddresses: {
+    input: schema<{ addresses: string[] }>(
+      (v) => isObjectRecord(v) && Array.isArray(v.addresses) && v.addresses.every((a) => typeof a === "string"),
+      "Expected addresses",
     ),
-    output: schema<{ entries: WorkspaceEntry[] }>(
-      (value) => isObjectRecord(value) && Array.isArray(value.entries),
-      "Expected a list of directory entries",
+    output: schema<{ known: string[] }>((v) => isObjectRecord(v) && Array.isArray(v.known), "Expected addresses"),
+  },
+  /** A folder with its rows, or a file, by its alpha path. */
+  openAddress: {
+    input: schema<AddressRequest>(isAddressRequest, "Expected { intentId: non-empty string, address: string }"),
+    output: schema<AddressResult>(
+      (value) => isObjectRecord(value) && typeof value.kind === "string" && typeof value.path === "string",
+      "Expected a folder or a file",
     ),
   },
-  readWorkspaceFile: {
-    /** `root` is the alpha address the document was opened from. */
-    input: schema<ProjectFileRequest & { root?: string }>(
-      (value) => isProjectFileRequest(value) && value.path.length > 0 &&
-        (!("root" in value) || typeof value.root === "string"),
-      "Expected { path: non-empty string, intentId: non-empty string, root?: string }",
+  /** The folders of the tab's ticket, for the map of the explorer. */
+  focusFolders: {
+    input: schema<{ intentId: string }>(isIntentRequest, "Expected an intent"),
+    output: schema<{ folders: FocusFolder[]; errors: string[] }>(
+      (value) => isObjectRecord(value) && Array.isArray(value.folders), "Expected folders"),
+  },
+  /** Keep a page open in the sidebar of a tab, or close it. Answers once Duet has it on disk. */
+  setPageOpen: {
+    input: schema<{ ticket: string; page: OpenPage; open: boolean }>(
+      (value) => isObjectRecord(value) && typeof value.ticket === "string" && isObjectRecord(value.page) &&
+        typeof value.open === "boolean",
+      "Expected a ticket, a page, and whether it is open",
     ),
-    output: schema<WorkspaceFileResult>(
-      (value) =>
-        isObjectRecord(value) &&
-        typeof value.kind === "string" &&
-        typeof value.path === "string" &&
-        typeof value.name === "string" &&
-        typeof value.size === "number",
-      "Expected a workspace file result",
-    ),
+    output: schema<{ open: OpenPage[] }>((value) => isObjectRecord(value) && Array.isArray(value.open), "Expected open pages"),
+  },
+  /** The notepad and the open documents of a tab as the disk has them now. */
+  openRows: {
+    input: schema<{ intentId: string }>(isIntentRequest, "Expected an intent"),
+    output: schema<{ rows: OpenRow[] }>((value) => isObjectRecord(value) && Array.isArray(value.rows), "Expected rows"),
+  },
+  /** Make the ticket's folder ready to work in: today, create its notepad if missing. */
+  prepareTicket: {
+    input: schema<{ intentId: string }>(isIntentRequest, "Expected an intent"),
+    output: schema<null>((value) => value === null, "Expected null"),
   },
   listIntents: {
     input: schema<null>((value) => value === null, "Expected null"),
@@ -262,35 +293,6 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-async function listDirectory(
-  projectRoot: string,
-  relativePath: string,
-): Promise<WorkspaceEntry[]> {
-  const { absolutePath, normalizedRelPath } =
-    await resolveProjectEntry(projectRoot, relativePath);
-  const entries = await readdir(absolutePath, { withFileTypes: true });
-  return entries
-    .filter((entry) => !IGNORED_NAMES.has(entry.name))
-    .map((entry): WorkspaceEntry => {
-      const kind = entry.isDirectory() ? "directory" : "file";
-      const entryPath = normalizedRelPath
-        ? `${normalizedRelPath}/${entry.name}`
-        : entry.name;
-      return {
-        name: entry.name,
-        path: entryPath,
-        kind,
-      };
-    })
-    .sort((a, b) =>
-      a.kind === b.kind
-        ? a.name.localeCompare(b.name)
-        : a.kind === "directory"
-          ? -1
-          : 1,
-    );
-}
-
 function isLikelyBinary(buffer: Buffer): boolean {
   const limit = Math.min(buffer.length, BINARY_SNIFF_BYTES);
   for (let i = 0; i < limit; i++) {
@@ -299,116 +301,21 @@ function isLikelyBinary(buffer: Buffer): boolean {
   return false;
 }
 
-async function readWorkspaceFile(
-  projectRoot: string,
-  relativePath: string,
-): Promise<WorkspaceFileResult> {
-  const { absolutePath, normalizedRelPath, info } =
-    await resolveProjectEntry(projectRoot, relativePath);
-  if (!normalizedRelPath) {
-    throw new Error("File path must not point to workspace root");
-  }
-  if (!info.isFile()) {
-    throw new Error(`Not a file: ${normalizedRelPath}`);
-  }
-
-  const name = basename(normalizedRelPath);
+async function readFileAt(absolutePath: string, info: Stats, address: string): Promise<WorkspaceFileResult> {
+  const name = addressName(address);
   const ext = extname(name).toLowerCase();
   const imageMime = IMAGE_MIME_BY_EXT[ext];
+  const about = { path: address, name, size: info.size };
 
   if (imageMime !== undefined) {
-    if (info.size > MAX_IMAGE_FILE_BYTES) {
-      return {
-        kind: "too-large",
-        path: normalizedRelPath,
-        name,
-        size: info.size,
-      };
-    }
+    if (info.size > MAX_IMAGE_FILE_BYTES) return { kind: "too-large", ...about };
     const bytes = await readFile(absolutePath);
-    return {
-      kind: "image",
-      path: normalizedRelPath,
-      name,
-      size: info.size,
-      dataUrl: `data:${imageMime};base64,${bytes.toString("base64")}`,
-    };
+    return { kind: "image", ...about, dataUrl: `data:${imageMime};base64,${bytes.toString("base64")}` };
   }
-
-  if (info.size > MAX_TEXT_FILE_BYTES) {
-    return {
-      kind: "too-large",
-      path: normalizedRelPath,
-      name,
-      size: info.size,
-    };
-  }
-
+  if (info.size > MAX_TEXT_FILE_BYTES) return { kind: "too-large", ...about };
   const bytes = await readFile(absolutePath);
-  if (isLikelyBinary(bytes)) {
-    return {
-      kind: "binary",
-      path: normalizedRelPath,
-      name,
-      size: info.size,
-    };
-  }
-
-  return {
-    kind: "text",
-    path: normalizedRelPath,
-    name,
-    size: info.size,
-    content: bytes.toString("utf8"),
-  };
-}
-
-function isIgnoredWatchPath(relPath: string): boolean {
-  const normalized = relPath.split(sep).join("/");
-  if (!normalized) return false;
-  if (
-    normalized === "bb-plugin/dist" ||
-    normalized.startsWith("bb-plugin/dist/")
-  ) {
-    return true;
-  }
-  const parts = normalized.split("/");
-  return parts.at(-1) === PAGES_FILE || parts.at(-1) === `.${PAGES_FILE}.tmp` ||
-    parts.some((part) => IGNORED_NAMES.has(part));
-}
-
-async function computeWorkspaceDigest(
-  dirPath: string,
-  relPrefix = "",
-  depth = 0,
-): Promise<string> {
-  if (depth > 4) return "";
-  let entries;
-  try {
-    entries = await readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return "";
-  }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  const chunks: string[] = [];
-  for (const entry of entries) {
-    if (IGNORED_NAMES.has(entry.name)) continue;
-    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-    if (isIgnoredWatchPath(rel)) continue;
-    const fullPath = join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      const sub = await computeWorkspaceDigest(fullPath, rel, depth + 1);
-      chunks.push(`D:${rel}[${sub}]`);
-    } else if (entry.isFile()) {
-      try {
-        const info = await stat(fullPath);
-        chunks.push(`F:${rel}:${info.size}:${Math.trunc(info.mtimeMs)}`);
-      } catch {
-        chunks.push(`F:${rel}:gone`);
-      }
-    }
-  }
-  return chunks.join("|");
+  if (isLikelyBinary(bytes)) return { kind: "binary", ...about };
+  return { kind: "text", ...about, content: bytes.toString("utf8") };
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -422,6 +329,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   };
 
+  // Documents and folders a window has shown lately: a change in one wakes the windows.
   const recentOpenFiles = new Map<string, number>();
   const trackOpenFile = (absolutePath: string) => {
     const now = Date.now();
@@ -463,11 +371,42 @@ export default async function plugin(bb: BbPluginApi) {
   /** Show the person the reason itself, not BB's wrapper around a failed call. */
   const explained = <T>(work: Promise<T>): Promise<T> =>
     work.catch((error: unknown) => refuse(error instanceof Error ? error.message : String(error)));
-  const projectRoot = (intentId: string | undefined): string | null => {
-    backendUrl();
-    const tab = selection.get(intentId);
-    return tab ? tab.root : refuse("This tab does not exist.", "not_found");
+
+  type Located = { address: string; path: string; root: string; exists: boolean; canonical: string };
+  type Refused = { address: string; error: string; code: string };
+  /** Ask Duet where alpha paths lead. It owns what an address means, and names the one address of each file. */
+  const locate = async (addresses: readonly string[]): Promise<(Located | Refused)[]> => addresses.length === 0 ? []
+    : (await explained(callDuet<{ paths: (Located | Refused)[] }>(
+      backendUrl(), "/paths/resolve", { body: { addresses }, timeoutMs: 15_000 }))).paths;
+  const gone = (address: string): never => refuse(`${address} is no longer there.`, "not_found");
+  /** A file or a folder that is there, inside the folder its address starts from. */
+  const entryAt = async (found: Located | Refused | undefined) => {
+    if (!found || "error" in found) return refuse(found?.error ?? "The address doesn't resolve.", "not_found");
+    const { absolutePath, info } = await resolveProjectEntry(found.root, relative(found.root, found.path))
+      .catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? gone(found.address) : Promise.reject(error));
+    return { ...found, absolutePath, info };
   };
+
+  const notepadOf = (ticket: string) => `@${ticket}/${NOTEPAD_FILE}`;
+  // Why the notepad of a ticket couldn't be made, for the row that shows it.
+  const notepadTrouble = new Map<string, string>();
+  /** Have Duet make the ticket's folder ready to work in: today that means its notepad is there. */
+  const prepare = async (ticket: string): Promise<void> => {
+    try {
+      // A ticket operation answers 200 for a refusal too.
+      const answer = await callDuet<{ text: string; is_error: boolean }>(
+        backendUrl(), "/tickets/prepare_ticket", { body: { ticket }, timeoutMs: 30_000 });
+      if (answer.is_error) throw new Error(answer.text.replace(/^Error: /, ""));
+      notepadTrouble.delete(ticket);
+    } catch (error) {
+      notepadTrouble.set(ticket, error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  };
+  // The tab each window is in, to tell entering a tab from a heartbeat.
+  const entered = new Map<string, string | null>();
+  // Where the rows of each tab's sidebar are on disk, for the watcher.
+  const rowPaths = new Map<string, string[]>();
 
   const projectFor = agentProjects(bb.sdk);
   const environment = agentEnvironments(bb.sdk, projectFor, (agent, tab) => deployAgent(backendUrl(), agent, tab));
@@ -538,39 +477,96 @@ export default async function plugin(bb: BbPluginApi) {
         return prepareAgent(name, tab, providerId);
       })());
     },
-    async alphaTarget({ intentId, address }) {
-      const root = projectRoot(intentId);
-      const tab = selection.get(intentId);
-      const link = parseAlphaAddress(address);
-      if (!link || !root || link.root !== tab?.path)
-        throw new Error("The address is outside the Project Files of this tab.");
+    async alphaTarget({ address }) {
+      const link = parseAlphaLink(address);
+      if (!link) throw new Error("This isn't an alpha path to a file or a folder.");
+      const target = link.address;
+      const found = await entryAt((await locate([target]))[0]);
+      if (found.info.isDirectory()) return { folder: target };
+      if (!found.info.isFile()) throw new Error("The address does not point to a file.");
       await refreshPrimaryHostId();
       if (!primaryHostId) throw new Error("BB's local machine is unavailable.");
-      const { absolutePath, info } = await resolveProjectEntry(root, link.path);
-      if (!info.isFile())
-        throw new Error("The address does not point to a file.");
-      if (link.selector && info.size > MAX_TEXT_FILE_BYTES)
+      if (link.selector && found.info.size > MAX_TEXT_FILE_BYTES)
         throw new Error("The file is too large to jump to a location in it.");
       return {
-        target: { kind: "host" as const, hostId: primaryHostId, path: absolutePath },
+        target: { kind: "host" as const, hostId: primaryHostId, path: found.absolutePath },
         location: link.selector
-          ? locate(link.selector, await readFile(absolutePath, "utf8"))
+          ? locate_(link.selector, await readFile(found.absolutePath, "utf8"))
           : null,
       };
     },
-    async listDirectory({ path, intentId }) {
-      if (state.availability.state !== "ready") return { entries: [] };
-      const root = projectRoot(intentId);
-      return { entries: root === null ? [] : await listDirectory(root, path) };
+    async knownAddresses({ addresses }) {
+      const targets = addresses.flatMap((address) => {
+        const link = parseAlphaLink(address);
+        return link ? [{ address, target: link.address }] : [];
+      });
+      const found = await locate(targets.map(({ target }) => target));
+      return { known: targets.filter((_, at) => { const row = found[at]; return row && !("error" in row) && row.exists; })
+        .map(({ address }) => address) };
     },
-    async readWorkspaceFile({ path, intentId, root: opened }) {
-      const root = projectRoot(intentId) ?? refuse("This tab has no Project Files folder.", "not_found");
-      // The window may not know yet that the ticket has another folder now. The same name there is another document.
-      if (opened !== undefined && opened !== selection.get(intentId)?.path) refuse(`This tab no longer shows ${opened}.`);
-      const { absolutePath } = await resolveProjectEntry(root, path).catch((error: NodeJS.ErrnoException) =>
-        error.code === "ENOENT" ? refuse(`${path} is no longer there.`, "not_found") : Promise.reject(error));
-      trackOpenFile(absolutePath);
-      return readWorkspaceFile(root, path);
+    async openAddress({ intentId, address }) {
+      if (!isAddress(address)) throw new Error("Expected an alpha path.");
+      let [found] = await locate([address]);
+      // The notepad may be gone for any reason. It is made again on the way to it.
+      if (found && !("error" in found) && !found.exists && found.canonical.toLowerCase() === notepadOf(intentId).toLowerCase()) {
+        await explained(prepare(intentId));
+        [found] = await locate([address]);
+      }
+      const entry = await entryAt(found);
+      // A pipe or a device would keep the read waiting for a writer.
+      if (!entry.info.isDirectory() && !entry.info.isFile()) throw new Error("The address does not point to a file or a folder.");
+      trackOpenFile(entry.absolutePath);
+      if (!entry.info.isDirectory()) {
+        return { ...(await readFileAt(entry.absolutePath, entry.info, address)), canonical: entry.canonical };
+      }
+      const listed = (await readdir(entry.absolutePath, { withFileTypes: true }))
+        .filter((row) => !isHiddenName(row.name));
+      const rows = await Promise.all(listed.map(async (row) => {
+        // macOS hands out names in NFD; an address is compared in NFC.
+        const name = row.name.normalize("NFC");
+        const isFolder = row.isDirectory() || (row.isSymbolicLink() &&
+          await stat(`${entry.absolutePath}/${row.name}`).then((info) => info.isDirectory(), () => false));
+        return { name, kind: isFolder ? "directory" as const : "file" as const, address: childAddress(address, name) };
+      }));
+      const located = await locate(rows.map((row) => row.address));
+      const entries = rows.map((row, at): AddressEntry => {
+        const one = located[at];
+        return { ...row, canonical: one && !("error" in one) ? one.canonical : row.address };
+      }).sort(compareEntries);
+      return { kind: "directory" as const, path: address, canonical: entry.canonical, entries };
+    },
+    async focusFolders({ intentId }) {
+      return explained(callDuet<{ folders: FocusFolder[]; errors: string[] }>(
+        backendUrl(), "/focus/folders", { body: { ticket: intentId }, timeoutMs: 30_000 }));
+    },
+    async setPageOpen({ ticket, page, open }) {
+      const answer = await explained(callDuet<{ open: OpenPage[] }>(
+        backendUrl(), open ? "/tabs/open-page" : "/tabs/close-page", { body: { ticket, page }, timeoutMs: 30_000 }));
+      state.opened(ticket, answer.open);
+      return answer;
+    },
+    async openRows({ intentId }) {
+      backendUrl();
+      const tab = selection.get(intentId) ?? refuse("This tab does not exist.", "not_found");
+      const addresses = [notepadOf(intentId), ...tab.open.flatMap((page) => "file" in page ? [page.file] : [])];
+      const found = await locate(addresses);
+      const paths: string[] = [];
+      const rows = await Promise.all(addresses.map(async (address, at): Promise<OpenRow> => {
+        const one = found[at];
+        if (!one || "error" in one) return { address, kind: "missing", reason: one?.error ?? "The address doesn't resolve." };
+        paths.push(one.path);
+        const info = await stat(one.path).catch(() => null);
+        if (info) return { address, kind: info.isDirectory() ? "directory" : "file" };
+        const reason = at === 0 ? notepadTrouble.get(intentId) ?? "The notepad isn't there yet." : "It is no longer there.";
+        return { address, kind: "missing", reason };
+      }));
+      rowPaths.set(intentId, paths);
+      return { rows };
+    },
+    async prepareTicket({ intentId }) {
+      await explained(prepare(intentId));
+      wakeWindows();
+      return null;
     },
     async listIntents() {
       return state.refresh();
@@ -621,6 +617,15 @@ export default async function plugin(bb: BbPluginApi) {
     },
     watchIntent({ clientId, intentId }) {
       selection.watch(clientId, intentId);
+      // Entering a tab makes its ticket ready. A heartbeat of the same tab doesn't.
+      if (intentId !== null && entered.get(clientId) !== intentId && selection.get(intentId)?.isNew !== true) {
+        // Either way the row of the notepad has something new to show: the file, or why it isn't there.
+        void prepare(intentId).catch((error: unknown) =>
+          bb.log.warn(`The notepad of ${intentId} isn't ready: ${error instanceof Error ? error.message : error}`))
+          .then(wakeWindows);
+      }
+      if (intentId === null) entered.delete(clientId);
+      else entered.set(clientId, intentId);
       return null;
     },
   });
@@ -629,19 +634,12 @@ export default async function plugin(bb: BbPluginApi) {
     if (state.availability.state !== "ready") {
       return new Response("Duet unavailable", { status: 503 });
     }
-    const params = new URL(context.req.url).searchParams;
-    const rawPath = params.get("path") ?? "";
-    if (!rawPath.trim()) {
-      return new Response("Missing path", { status: 400 });
+    const address = new URL(context.req.url).searchParams.get("address") ?? "";
+    if (!isAddress(address)) {
+      return new Response("Missing address", { status: 400 });
     }
     try {
-      const root = projectRoot(params.get("intentId") ?? undefined);
-      if (root === null) return new Response("Not found", { status: 404 });
-      const { absolutePath, normalizedRelPath, info } =
-        await resolveProjectEntry(root, rawPath);
-      if (!normalizedRelPath) {
-        return new Response("Invalid path", { status: 400 });
-      }
+      const { absolutePath, info } = await entryAt((await locate([address]))[0]);
       if (!info.isFile() || info.size > MAX_IMAGE_FILE_BYTES) {
         return new Response("Not found", { status: 404 });
       }
@@ -662,23 +660,27 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
-  /** What the files on screen look like now: the trees of watched tabs and recently opened documents. */
+  /** What the files on screen look like now: the rows of watched tabs and the documents and folders shown lately. */
   async function filesDigest(): Promise<string> {
-    const roots = [...new Set(selection.watchedTabs().flatMap(({ root }) => root ?? []))].sort();
-    const trees = await Promise.all(roots.map(async (root) => [root, await computeWorkspaceDigest(root)] as const));
     const now = Date.now();
     for (const [filePath, seenAt] of recentOpenFiles) {
       if (now - seenAt > OPEN_FILE_WATCH_TTL_MS) recentOpenFiles.delete(filePath);
     }
-    const files = await Promise.all([...recentOpenFiles.keys()].sort().map(async (filePath) => {
+    const watched = new Set(selection.watchedTabs().map(({ id }) => id));
+    for (const ticket of rowPaths.keys()) if (!watched.has(ticket)) rowPaths.delete(ticket);
+    const paths = [...new Set([...recentOpenFiles.keys(), ...[...rowPaths.values()].flat()])].sort();
+    // A folder is what its rows are. Its own time also changes when Duet replaces the page file
+    // of a ticket on every move between pages, which is nothing a window shows.
+    return JSON.stringify(await Promise.all(paths.map(async (filePath) => {
       try {
         const info = await stat(filePath);
-        return `${filePath}:${info.size}:${Math.trunc(info.mtimeMs)}`;
+        if (!info.isDirectory()) return `${filePath}:${info.size}:${Math.trunc(info.mtimeMs)}`;
+        const rows = (await readdir(filePath, { withFileTypes: true })).filter((row) => !isHiddenName(row.name));
+        return `${filePath}:${rows.map((row) => `${row.name}${row.isDirectory() ? "/" : ""}`).sort().join("|")}`;
       } catch {
         return `${filePath}:gone`;
       }
-    }));
-    return JSON.stringify([trees, files]);
+    })));
   }
 
   bb.background.service("workspace-watcher", {

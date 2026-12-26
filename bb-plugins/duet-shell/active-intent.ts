@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { OpenRequest } from "./open-ticket";
-import type { OpenableTab } from "./tabs";
+import type { OpenableTab, OpenPage } from "./tabs";
 import type { Selection } from "./window-tabs";
 
 // What this window has selected, for the parts of the plugin outside the bar.
@@ -17,7 +17,7 @@ let current: WindowTab = { selection: null, tab: null, isNew: false, duetReady: 
 const listeners = new Set<() => void>();
 
 const shown = ({ selection, tab, duetReady }: WindowTab) =>
-  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.path, tab.root, tab.name, tab.emoji]]);
+  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.name, tab.emoji, tab.open]]);
 
 export function publishWindowTab(next: WindowTab) {
   const same = shown(current) === shown(next);
@@ -52,6 +52,19 @@ export class TicketNotShownError extends Error {
     this.ticket = ticket;
   }
 }
+
+// The bar owns the tabs this window shows. After keeping a page open or closing it, the part
+// that asked hands the bar Duet's answer, so the window shows it without waiting for the next poll.
+let openPagesTaker: ((ticket: string, open: readonly OpenPage[]) => void) | null = null;
+
+export function registerOpenPagesTaker(take: (ticket: string, open: readonly OpenPage[]) => void) {
+  openPagesTaker = take;
+  return () => {
+    if (openPagesTaker === take) openPagesTaker = null;
+  };
+}
+
+export const showOpenPages = (ticket: string, open: readonly OpenPage[]): void => openPagesTaker?.(ticket, open);
 
 // The bar owns the selection. Other parts ask it to open a ticket.
 let opener: ((request: OpenRequest) => Promise<void>) | null = null;

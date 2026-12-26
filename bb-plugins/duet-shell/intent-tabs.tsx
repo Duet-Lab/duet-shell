@@ -11,7 +11,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { publishWindowTab, registerFormOpener, registerTicketOpener, TicketNotShownError } from "./active-intent";
+import { publishWindowTab, registerFormOpener, registerOpenPagesTaker, registerTicketOpener, TicketNotShownError } from "./active-intent";
 import {
   createPageSaver, currentPage, inSection, intentSubPath, openNewThread, toSavedPage,
   type Page,
@@ -164,7 +164,7 @@ function ArchivedThreadFallback({ fallBack }: { fallBack: () => void }) {
 }
 
 const routeOf = (page: Page) =>
-  page.kind === "thread" ? `thread:${page.id}` : page.kind === "file" ? `file:${page.path}` : `web:${page.id}`;
+  page.kind === "thread" ? `thread:${page.id}` : page.kind === "file" ? `file:${page.address}` : `web:${page.id}`;
 
 /** Where a page to show comes from; `fallback` is a thread that only stands in for a page that is gone. */
 type PageSource = "window" | "ticket" | "fallback";
@@ -252,6 +252,16 @@ function IntentTabsBar() {
       choose(successor(before?.intents ?? [], next.intents, now));
     }
   }, [choose, saver]);
+
+  // Duet's answer to keeping a page open or closing it, from the part of the plugin that asked.
+  useEffect(() => registerOpenPagesTaker((ticket, open) => {
+    const now = latest.current.snapshot;
+    if (!now) return;
+    change.current += 1;
+    const next = { ...now, intents: now.intents.map((tab) => tab.id === ticket ? { ...tab, open } : tab) };
+    latest.current.snapshot = next;
+    setSnapshot(next);
+  }), []);
 
   const loadTabs = useCallback((): Promise<void> => {
     const asked = change.current;
@@ -419,7 +429,7 @@ function IntentTabsBar() {
   const goTo = useCallback((tab: OpenableTab, next: Page, from: PageSource) => {
     expected.current = { route: `${tab.id} ${routeOf(next)}`, from };
     if (next.kind === "thread") navigate.toThread(next.id);
-    else navigate.toPluginPanel(next.kind, { subPath: intentSubPath(tab.id, next.kind === "file" ? next.path : next.id) });
+    else navigate.toPluginPanel(next.kind, { subPath: intentSubPath(tab.id, next.kind === "file" ? next.address : next.id) });
   }, [navigate]);
 
   /** Show the last page of a tab, or its freshest thread, or a form for a new one. */

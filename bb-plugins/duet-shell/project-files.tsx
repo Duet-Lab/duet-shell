@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   experimental_Icon as Icon,
@@ -6,12 +6,17 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import type { WorkspaceEntry, rpcContract } from "./server";
+import { addressTrail, compareEntries, isDotName, openTree, type OpenNode } from "./addresses";
+import type { OpenRow, rpcContract } from "./server";
 import { useActiveIntent, useDuetReady } from "./active-intent";
+import {
+  CopyAddressButton, notepadAddress, openExplorer, PinButton, setShowHidden, showAddress, useFolderKids, useShowHidden,
+} from "./file-explorer";
 import { useHostInBbMarkup } from "./sidebar-host";
 import { useActiveMainView } from "./workspace-viewers";
 import { WEB_SITES } from "./web-pages";
 import { intentSubPath } from "./intent-pages";
+import type { OpenableTab } from "./tabs";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -33,202 +38,231 @@ function placeAfterThreadList(element: HTMLElement): void {
   if (!isPlaced) list.after(element);
 }
 
-interface DirectoryTreeRowsProps {
-  entries: readonly WorkspaceEntry[];
-  depth: number;
-  expandedDirs: ReadonlySet<string>;
-  childrenByDir: ReadonlyMap<string, readonly WorkspaceEntry[]>;
-  activeFilePath: string | null;
-  onToggleDir: (dirPath: string) => void;
-  onSelectFile: (filePath: string) => void;
-}
+const ROW_ACTION =
+  "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors " +
+  "hover:bg-muted hover:text-foreground";
 
-function DirectoryTreeRows({
-  entries,
-  depth,
-  expandedDirs,
-  childrenByDir,
-  activeFilePath,
-  onToggleDir,
-  onSelectFile,
-}: DirectoryTreeRowsProps) {
-  return (
-    <ul className={depth === 0 ? "mt-1" : ""}>
-      {entries.map((entry) => {
-        const isDir = entry.kind === "directory";
-        const isExpanded = isDir && expandedDirs.has(entry.path);
-        const isActiveFile = !isDir && activeFilePath === entry.path;
-        const paddingLeftPx = 8 + depth * 14;
-        const nested = isDir ? childrenByDir.get(entry.path) : undefined;
+// What each tab has unfolded and folded in its sidebar, in this window. A pinned folder shows what
+// is inside only once unfolded; a folder on the way to something pinned is open until folded.
+const unfoldedRows = new Map<string, ReadonlySet<string>>();
+const foldedRows = new Map<string, ReadonlySet<string>>();
 
-        return (
-          <li key={entry.path}>
-            <button
-              type="button"
-              title={entry.path}
-              style={{ paddingLeft: `${paddingLeftPx}px` }}
-              onClick={() =>
-                isDir ? onToggleDir(entry.path) : onSelectFile(entry.path)
-              }
-              className={`flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-sm transition-colors ${
-                isActiveFile
-                  ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
-                  : "text-sidebar-foreground hover:bg-sidebar-accent/60"
-              }`}
-            >
-              {isDir ? (
-                <Icon
-                  name={isExpanded ? "ChevronDown" : "ChevronRight"}
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                  aria-hidden="true"
-                />
-              ) : (
-                <span className="size-3.5 shrink-0" aria-hidden="true" />
-              )}
-              <Icon
-                name={isDir ? "Folder" : "File"}
-                className="size-4 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-            </button>
-            {isDir && isExpanded && nested !== undefined ? (
-              <DirectoryTreeRows
-                entries={nested}
-                depth={depth + 1}
-                expandedDirs={expandedDirs}
-                childrenByDir={childrenByDir}
-                activeFilePath={activeFilePath}
-                onToggleDir={onToggleDir}
-                onSelectFile={onSelectFile}
-              />
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
+type RowKind = "file" | "directory" | "missing" | "way";
 
-function ProjectFiles({ intentId, rootPath }: { intentId: string; rootPath: string }) {
+function TreeRow({ tab, address, label, icon, kind, reason, active, depth, pinnable, marked = false, open, onToggle }: {
+  tab: OpenableTab; address: string; label: string; icon: string;
+  /** `way` is a folder that is only on the way to something pinned. */
+  kind: RowKind; reason?: string; active: boolean; depth: number;
+  /** Whether the row has a pin: all but the notepad. */
+  pinnable: boolean;
+  /** A pin that stays in sight: a pinned folder, or a pinned row among the unpinned ones of a folder. */
+  marked?: boolean;
+  /** For a folder: whether it shows what is inside, and the click that changes that. */
+  open?: boolean; onToggle?: () => void;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
+  const missing = kind === "missing";
+  const isFolder = kind === "directory" || kind === "way";
+  return (
+    <li
+      className={`group/row flex h-7 items-center rounded-md pr-0.5 transition-colors ${
+        active ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent/60"
+      }`}
+    >
+      <button
+        type="button"
+        title={missing ? `${address} — ${reason ?? "It is no longer there."}` : address}
+        aria-expanded={isFolder ? open === true : undefined}
+        style={{ paddingLeft: `${4 + depth * 14}px` }}
+        onClick={() => {
+          // A click on a folder unfolds it in place and changes nothing else.
+          if (isFolder) return onToggle?.();
+          // The notepad may have failed to appear: a click on its row tries again.
+          if (missing && !pinnable) void rpc.call("prepareTicket", { intentId: tab.id }).catch(() => {});
+          showAddress(navigate, tab.id, address);
+        }}
+        className={`flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md text-left text-sm ${missing ? "opacity-50" : ""}`}
+      >
+        {isFolder ? (
+          <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+        ) : (
+          <span className="size-3.5 shrink-0" aria-hidden="true" />
+        )}
+        <Icon
+          name={isFolder ? (open ? "FolderOpen" : "Folder") : icon}
+          className="size-4 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+        <span className="min-w-0 truncate">{label}</span>
+      </button>
+      <span className="flex shrink-0 items-center">
+        <span className="hidden items-center group-focus-within/row:flex group-hover/row:flex">
+          {isFolder ? (
+            <button
+              type="button"
+              title="Browse this folder"
+              aria-label="Browse this folder"
+              className={ROW_ACTION}
+              onClick={(event) => { event.stopPropagation(); showAddress(navigate, tab.id, address); }}
+            >
+              <Icon name="FolderSearch" className="size-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+          <CopyAddressButton address={address} />
+        </span>
+        {pinnable ? (
+          <span className={marked ? "flex" : "hidden group-focus-within/row:flex group-hover/row:flex"}>
+            <PinButton tab={tab} address={address} />
+          </span>
+        ) : null}
+      </span>
+    </li>
+  );
+}
+
+/**
+ * What the person keeps open in this tab, as one tree from the heads of the alpha paths: the
+ * notepad in its ticket, always, and what they pinned. A folder that is only on the way to
+ * something pinned shows just that; a pinned folder shows everything inside it.
+ */
+function ProjectFiles({ tab }: { tab: OpenableTab }) {
+  const rpc = useRpc<typeof rpcContract>();
   const activeView = useActiveMainView();
+  const showHidden = useShowHidden();
+  const [rows, setRows] = useState<ReadonlyMap<string, OpenRow>>(() => new Map());
+  const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => unfoldedRows.get(tab.id) ?? new Set());
+  const [folded, setFolded] = useState<ReadonlySet<string>>(() => foldedRows.get(tab.id) ?? new Set());
+  unfoldedRows.set(tab.id, unfolded);
+  foldedRows.set(tab.id, folded);
+  const listed = JSON.stringify(tab.open);
 
-  const [rootEntries, setRootEntries] = useState<WorkspaceEntry[] | null>(null);
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const expandedDirsRef = useRef(expandedDirs);
-  expandedDirsRef.current = expandedDirs;
-  const [childrenByDir, setChildrenByDir] = useState<
-    Map<string, readonly WorkspaceEntry[]>
-  >(() => new Map());
-  const [error, setError] = useState<string | null>(null);
-
-  const loadDir = useCallback(
-    (dirPath: string) =>
-      rpc.call("listDirectory", { path: dirPath, intentId }).then((res) => res.entries),
-    [rpc, intentId],
-  );
-
-  const refreshLoaded = useCallback(() => {
-    loadDir("").then(
-      (entries) => {
-        setRootEntries(entries);
-        setError(null);
-      },
-      (cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
+  // What each row is on disk now: a file, a folder, or gone. The list itself comes with the tab.
+  const check = useCallback(() => {
+    let current = true;
+    rpc.call("openRows", { intentId: tab.id }).then(
+      (answer) => { if (current) setRows(new Map(answer.rows.map((row) => [row.address, row]))); },
+      () => {
+        // The rows stay as they were; the next change on disk asks again.
       },
     );
-    for (const dirPath of expandedDirsRef.current) {
-      loadDir(dirPath).then(
-        (entries) => {
-          setChildrenByDir((prev) => {
-            const next = new Map(prev);
-            next.set(dirPath, entries);
-            return next;
-          });
-        },
-        () => {
-          // Directory may have been removed or renamed.
-          setExpandedDirs((prev) => {
-            if (!prev.has(dirPath)) return prev;
-            const next = new Set(prev);
-            next.delete(dirPath);
-            return next;
-          });
-        },
-      );
-    }
-  }, [loadDir]);
+    return () => { current = false; };
+  }, [rpc, tab.id]);
+  useEffect(() => check(), [check, listed]);
+  useRealtime(WORKSPACE_CHANGED_CHANNEL, check);
 
+  const pinned = useMemo(() => tab.open.flatMap((page) => "file" in page ? [page.file] : []), [listed]);
+  const notepad = notepadAddress(tab.id);
+  const tree = useMemo(() => openTree(notepad, pinned), [notepad, pinned]);
+
+  // Something pinned just now must be in sight: the way to it opens, through pinned folders too.
+  const seen = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    refreshLoaded();
-    window.addEventListener("focus", refreshLoaded);
-    return () => {
-      window.removeEventListener("focus", refreshLoaded);
-    };
-  }, [refreshLoaded]);
+    const fresh = pinned.filter((address) => !seen.current.has(address));
+    seen.current = new Set(pinned);
+    const way = new Set(fresh.flatMap((address) => addressTrail(address).slice(0, -1).map((step) => step.address)));
+    if (way.size === 0) return;
+    setFolded((previous) => new Set([...previous].filter((address) => !way.has(address))));
+    setUnfolded((previous) => new Set([...previous, ...[...way].filter((address) => pinned.includes(address))]));
+  }, [pinned]);
 
-  useRealtime(WORKSPACE_CHANGED_CHANNEL, refreshLoaded);
+  const kids = useFolderKids(tab.id, useMemo(() => [...unfolded], [unfolded]));
+  const flip = (change: typeof setUnfolded, address: string) => change((previous) => {
+    const next = new Set(previous);
+    if (!next.delete(address)) next.add(address);
+    return next;
+  });
 
-  const handleToggleDir = useCallback(
-    (dirPath: string) => {
-      const willExpand = !expandedDirsRef.current.has(dirPath);
-      setExpandedDirs((prev) => {
-        const next = new Set(prev);
-        if (next.has(dirPath)) next.delete(dirPath);
-        else next.add(dirPath);
-        return next;
-      });
-      if (willExpand) {
-        loadDir(dirPath).then(
-          (entries) => {
-            setChildrenByDir((prevMap) => {
-              const updated = new Map(prevMap);
-              updated.set(dirPath, entries);
-              return updated;
-            });
-          },
-          () => {},
-        );
-      }
-    },
-    [loadDir],
-  );
+  const shown = activeView?.kind === "file" && activeView.intentId === tab.id
+    ? activeView.canonical ?? activeView.address : null;
+  const isShown = (address: string) => shown !== null && shown.toLowerCase() === address.toLowerCase();
+  const kindOf = (node: OpenNode): RowKind => node.notepad ? rows.get(notepad)?.kind ?? "file"
+    : node.pinned ? rows.get(node.address)?.kind ?? (node.children.length > 0 ? "directory" : "file") : "way";
+  const holdsPinned = (address: string) => pinned.some((other) => other === address || other.startsWith(`${address}/`));
 
-  const handleSelectFile = useCallback(
-    (filePath: string) => {
-      navigate.toPluginPanel("file", { subPath: intentSubPath(intentId, filePath) });
-    },
-    [navigate, intentId],
-  );
+  /** Everything inside a pinned folder that is unfolded, each folder in it unfolding the same way. */
+  const inside = (folder: string, depth: number): ReactNode[] => {
+    const found = kids.get(folder);
+    const note = (text: string) => [
+      <li key={`${folder} note`} style={{ paddingLeft: `${4 + depth * 14 + 40}px` }}
+        className="flex h-6 items-center text-xs text-muted-foreground">{text}</li>];
+    if (!found) return note("Loading…");
+    if (found.state === "error") return note(found.message);
+    // A hidden name is left out, unless something pinned is there.
+    const entries = found.entries.filter((entry) => showHidden || !isDotName(entry.name) || holdsPinned(entry.canonical));
+    if (entries.length === 0) return note(found.entries.length === 0 ? "Empty" : "Only hidden files");
+    return entries.flatMap((entry) => {
+      const open = entry.kind === "directory" && unfolded.has(entry.address);
+      return [
+        <TreeRow
+          key={`in ${entry.address}`} tab={tab} address={entry.canonical} label={entry.name} icon="File" depth={depth}
+          kind={entry.kind} active={isShown(entry.canonical)} pinnable marked={pinned.includes(entry.canonical)}
+          open={open} onToggle={() => flip(setUnfolded, entry.address)}
+        />,
+        ...(open ? inside(entry.address, depth + 1) : []),
+      ];
+    });
+  };
+  /** Pinned things under a pinned folder that are gone from the disk: its listing can't show them. */
+  const gone = (node: OpenNode, depth: number): ReactNode[] => node.children.flatMap((child) => [
+    ...(child.pinned && kindOf(child) === "missing" ? [
+      <TreeRow
+        key={`gone ${child.address}`} tab={tab} address={child.address} label={child.name} icon="File" depth={depth}
+        kind="missing" reason={rows.get(child.address)?.reason} active={false} pinnable marked
+      />] : []),
+    ...gone(child, depth),
+  ]);
+  // The notepad is always there, so it keeps one place: first in its ticket, whatever is pinned around it.
+  const ordered = (nodes: readonly OpenNode[]) => [...nodes].sort((a, b) => a.notepad !== b.notepad ? (a.notepad ? -1 : 1) : compareEntries(
+    { name: a.name, kind: a.children.length > 0 || kindOf(a) === "directory" ? "directory" : "file" },
+    { name: b.name, kind: b.children.length > 0 || kindOf(b) === "directory" ? "directory" : "file" }));
+  /**
+   * A row of the tree. Folders that only lead to one more folder share a row: `DUE117 / 03_Design`.
+   * A long chain keeps its head and its last folder, the two that say where one is: `Duet.git / … / spec`.
+   */
+  const branch = (node: OpenNode, depth: number, lead: readonly string[] = []): ReactNode[] => {
+    const kind = kindOf(node);
+    const chain = [...lead, node.notepad ? "Notepad" : node.name];
+    const label = chain.length > 2 ? `${chain[0]} / … / ${chain.at(-1)}` : chain.join(" / ");
+    const only = node.children.length === 1 ? node.children[0] : undefined;
+    if (kind === "way" && only && (only.children.length > 0 || kindOf(only) === "directory")) {
+      return branch(only, depth, chain);
+    }
+    if (kind === "way") {
+      const open = !folded.has(node.address);
+      return [
+        <TreeRow
+          key={`top ${node.address}`} tab={tab} address={node.address} label={label} icon="Folder" depth={depth}
+          kind="way" active={isShown(node.address)} pinnable open={open} onToggle={() => flip(setFolded, node.address)}
+        />,
+        ...(open ? ordered(node.children).flatMap((child) => branch(child, depth + 1)) : []),
+      ];
+    }
+    if (kind === "directory") {
+      const open = unfolded.has(node.address);
+      return [
+        <TreeRow
+          key={`top ${node.address}`} tab={tab} address={node.address} label={label} icon="Folder" depth={depth}
+          kind="directory" active={isShown(node.address)} pinnable marked open={open}
+          onToggle={() => flip(setUnfolded, node.address)}
+        />,
+        ...(open ? [...inside(node.address, depth + 1), ...gone(node, depth + 1)] : []),
+      ];
+    }
+    return [
+      <TreeRow
+        key={`top ${node.address}`} tab={tab} address={node.address} label={label} icon={node.notepad ? "EditFile" : "File"}
+        depth={depth} kind={kind} reason={rows.get(node.address)?.reason} active={isShown(node.address)} pinnable={!node.notepad}
+      />,
+    ];
+  };
 
-  const activeFilePath =
-    activeView?.kind === "file" && activeView.intentId === intentId
-      ? activeView.path : null;
-
-  return error !== null ? (
-    <p role="alert" title={rootPath} className="px-2 py-1 text-xs text-destructive">
-      {error}
-    </p>
-  ) : rootEntries !== null ? (
-    <DirectoryTreeRows
-      entries={rootEntries}
-      depth={0}
-      expandedDirs={expandedDirs}
-      childrenByDir={childrenByDir}
-      activeFilePath={activeFilePath}
-      onToggleDir={handleToggleDir}
-      onSelectFile={handleSelectFile}
-    />
-  ) : null;
+  return <ul className="mt-1">{tree.flatMap((root) => branch(root, 0))}</ul>;
 }
 
 function SidebarExtraSections() {
   const duetReady = useDuetReady();
+  const showHidden = useShowHidden();
   const intent = useActiveIntent();
   const navigate = useBbNavigate();
   const activeView = useActiveMainView();
@@ -248,16 +282,40 @@ function SidebarExtraSections() {
   return (
     <div className="min-w-0 space-y-3 pb-2">
       <section aria-label="Project Files" className="min-w-0 px-2">
-        <h2 title={intent?.path ?? undefined} className="flex h-6 items-center pl-2 text-xs font-normal text-muted-foreground">
-          Project Files
+        <h2 className="group/head flex h-6 items-center justify-between pl-2 pr-0.5 text-xs font-normal text-muted-foreground">
+          <button
+            type="button"
+            title="Browse all folders of this tab"
+            onClick={() => openExplorer(navigate, intent.id)}
+            className="rounded transition-colors hover:text-foreground"
+          >
+            Project Files
+          </button>
+          <span className="flex items-center">
+            <button
+              type="button"
+              title={showHidden ? "Hide hidden files: names that start with a dot" : "Show hidden files: names that start with a dot"}
+              aria-label="Show hidden files"
+              aria-pressed={showHidden}
+              onClick={() => setShowHidden(!showHidden)}
+              className={`size-6 items-center justify-center rounded-md transition-colors hover:bg-sidebar-accent/60 hover:text-foreground ${
+                showHidden ? "inline-flex text-foreground" : "hidden group-hover/head:inline-flex"
+              }`}
+            >
+              <Icon name={showHidden ? "Eye" : "EyeOff"} className="size-3.5" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              title="Browse all folders of this tab"
+              aria-label="Browse all folders of this tab"
+              onClick={() => openExplorer(navigate, intent.id)}
+              className="hidden size-6 items-center justify-center rounded-md transition-colors hover:bg-sidebar-accent/60 hover:text-foreground group-hover/head:inline-flex"
+            >
+              <Icon name="FolderSearch" className="size-3.5" aria-hidden="true" />
+            </button>
+          </span>
         </h2>
-        {intent?.path ? (
-          <ProjectFiles key={JSON.stringify([intent.id, intent.path])} intentId={intent.id} rootPath={intent.path} />
-        ) : (
-          <p className="px-2 py-1 text-xs text-muted-foreground">
-            Duet found no folder for this ticket.
-          </p>
-        )}
+        <ProjectFiles key={intent.id} tab={intent} />
       </section>
 
       <section aria-label="Web Pages" className="min-w-0 px-2">

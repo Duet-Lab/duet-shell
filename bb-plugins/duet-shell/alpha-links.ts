@@ -8,6 +8,20 @@ export function parseAlphaAddress(input: string) {
   return { root: m[1], path, selector: m[3]?.trim() ?? "" };
 }
 
+/**
+ * What an inline literal may lead to: an alpha path to a file or a folder, with a place in
+ * the file if it names one, or the bare head of a workspace, a ticket, or a repo. Whether
+ * anything is there is Duet's to say: `@property` has this form too.
+ */
+export function parseAlphaLink(input: string): { address: string; selector: string } | null {
+  // A folder is often written with a slash at its end.
+  const text = input.trim().replace(/\/+$/, "");
+  const link = parseAlphaAddress(text);
+  if (link) return { address: `${link.root}/${link.path}`, selector: link.selector };
+  const head = text;
+  return /^@[^\s/#\\\x00-\x1f]+$/u.test(head) && head !== "@." && head !== "@.." ? { address: head, selector: "" } : null;
+}
+
 export type Location = { kind: "line"; line: number; column: null } |
   { kind: "range"; startLine: number; endLine: number };
 

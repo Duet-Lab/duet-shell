@@ -6,6 +6,9 @@ export type TabPlace = "pinned" | "active" | "basket";
 /** The last page of a tab, as saved with its ticket. */
 export type SavedPage = { file: string } | { url: string; scroll?: number } | { thread: string };
 
+/** A page kept open in the sidebar: a document or a folder by its alpha path, or a website. */
+export type OpenPage = { file: string } | { url: string; scroll?: number };
+
 /** A tab in an answer of Duet. */
 export interface DuetTab {
   /** Null for a New intent tab, which has its ID in `new`. */
@@ -17,10 +20,11 @@ export interface DuetTab {
   icon: string | null;
   /** A named hue. The local appearance supplies the paint. */
   color: string | null;
-  filesRoot: { address: string; path: string } | null;
   shelf: "work" | "backlog" | "archive" | null;
   paused: string | null;
   page: SavedPage | null;
+  /** Missing in an answer of a Duet that doesn't keep pages open yet. */
+  open?: OpenPage[];
   errors: string[];
 }
 
@@ -35,13 +39,11 @@ export interface IntentTab {
   name: string;
   emoji: string;
   color: string | null;
-  /** The alpha address of the Project Files folder, e.g. `@DuetLab`. */
-  path: string | null;
-  /** The same folder on this machine. */
-  root: string | null;
   archived: boolean;
   paused: string | null;
   page: SavedPage | null;
+  /** What the person keeps open in the sidebar, in its order. The notepad is not listed: it is always open. */
+  open: readonly OpenPage[];
   errors: string[];
 }
 
@@ -66,11 +68,10 @@ export function toIntentTab(tab: DuetTab): IntentTab {
     name: tab.ticket === null ? NEW_INTENT.name : tab.name || id,
     emoji: tab.ticket === null ? NEW_INTENT.emoji : tab.icon ?? "",
     color: typeof tab.color === "string" ? tab.color : null,
-    path: tab.filesRoot?.address ?? null,
-    root: tab.filesRoot?.path ?? null,
     archived: tab.shelf === "archive",
     paused: tab.paused,
     page: tab.page,
+    open: tab.open ?? [],
     errors: tab.errors,
   };
 }

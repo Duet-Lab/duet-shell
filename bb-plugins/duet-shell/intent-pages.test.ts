@@ -7,20 +7,20 @@ import {
 import type { OpenableTab, SavedPage } from "./tabs.ts";
 
 const tab = (id: string, change: Partial<OpenableTab> = {}): OpenableTab => ({
-  id, place: "active", sectionId: `sec_${id}`, name: id, emoji: "", color: null, path: "@Studio", root: "/studio",
+  id, place: "active", sectionId: `sec_${id}`, name: id, emoji: "", color: null, open: [],
   archived: false, paused: null, page: null, errors: [], ...change,
 });
 
 const sun = tab("LABX01", { sectionId: "s" });
-const moon = tab("LABX02", { sectionId: "m", path: "@Research" });
+const moon = tab("LABX02", { sectionId: "m" });
 const thread = { id: "t", sectionId: "s", parentThreadId: null, isArchived: false, isHidden: false, latestAttentionAt: 1 };
-const file: Page & { kind: "file" } = { kind: "file", path: "A folder/100% #1.md", intentId: moon.id, root: "@Research" };
+const file: Page & { kind: "file" } = { kind: "file", address: "@Research/A folder/100% #1.md", intentId: moon.id };
 const threadPage: Page = { kind: "thread", id: "t" };
 
 test("between tabs a window returns to its own page, else to the ticket's, else to the freshest thread", () => {
   const pages = createIntentPages();
   const withPage = { ...moon, page: { file: "@Research/INDEX.md" } };
-  deepStrictEqual(pages.restore(withPage, []), { page: { kind: "file", intentId: moon.id, path: "INDEX.md", root: "@Research" }, from: "ticket" });
+  deepStrictEqual(pages.restore(withPage, []), { page: { kind: "file", intentId: moon.id, address: "@Research/INDEX.md" }, from: "ticket" });
   pages.remember(moon, file);
   deepStrictEqual(pages.restore(withPage, []), { page: file, from: "window" });
   pages.forget(moon.id);
@@ -45,17 +45,18 @@ test("a thread must still belong to the tab, otherwise the freshest one opens", 
   equal(pages.restore(sun, [child, { ...thread, sectionId: null, parentThreadId: "child" }]), undefined);
 });
 
-test("a page cannot follow a tab to another root or section", () => {
+test("a page cannot follow a tab to another section, and belongs to the tab it was opened in", () => {
   const pages = createIntentPages();
   pages.remember(moon, file);
-  equal(pages.restore({ ...moon, path: "@Studio" }, []), undefined);
   equal(pages.restore({ ...moon, sectionId: "s" }, []), undefined);
   equal(currentPage(sun, null, file, []), null);
   equal(currentPage(moon, "t", null, [thread]), null);
-  // The ticket now shows another folder. A document of the same name there is not the one on screen.
   deepStrictEqual(currentPage(moon, null, file, []), file);
-  equal(currentPage({ ...moon, path: "@Studio" }, null, file, []), null);
-  equal(intentSubPath(sun.id, file.path), "intent/LABX01/A folder/100% #1.md");
+  equal(intentSubPath(sun.id, file.address), "intent/LABX01/@Research/A folder/100% #1.md");
+  // The map of the tab's folders is a page of the window, but not one a ticket can keep.
+  const map: Page = { kind: "file", address: "", intentId: moon.id };
+  deepStrictEqual(currentPage(moon, null, map, []), map);
+  equal(toSavedPage(map), null);
 });
 
 test("pages survive the trip through the ticket", () => {
@@ -68,8 +69,9 @@ test("pages survive the trip through the ticket", () => {
   deepStrictEqual(toSavedPage({ ...web, scroll: undefined }), { url: web.url });
   deepStrictEqual(fromSavedPage(sun, { url: web.url, scroll: 300 }, () => "google"), { ...web, scroll: 300 });
   equal((fromSavedPage(sun, { url: "https://example.org/" }) as { id: string }).id, "page");
-  deepStrictEqual(fromSavedPage(sun, { file: "@Elsewhere/a.md" }), { kind: "file", intentId: sun.id, path: "", root: "@Studio" });
-  equal((fromSavedPage(sun, { file: "@StudioTwo/a.md" }) as { path: string }).path, "");
+  // A document or a folder anywhere Duet knows opens by its address, whatever the tab's own folders are.
+  deepStrictEqual(fromSavedPage(sun, { file: "@Elsewhere/a.md" }), { kind: "file", intentId: sun.id, address: "@Elsewhere/a.md" });
+  deepStrictEqual(toSavedPage({ kind: "file", intentId: sun.id, address: "@Elsewhere", canonical: "@Other" }), { file: "@Elsewhere" });
   for (const url of ["about:blank", "file:///tmp/test", "", "https://me:secret@example.org/"]) {
     equal(toSavedPage({ kind: "web", intentId: sun.id, id: "page", url }), null);
   }

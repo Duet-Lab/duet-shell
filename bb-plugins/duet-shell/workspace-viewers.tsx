@@ -17,9 +17,13 @@ import {
   type ExperimentalPageTitle,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
+import { relativeAddress } from "./addresses";
 import { AlphaDocument } from "./alpha-document";
 import { useActiveIntent } from "./active-intent";
-import { intentSubPath, webAddress, type ViewerPage } from "./intent-pages";
+import {
+  Breadcrumb, CopyAddressButton, FolderMap, FolderTree, forgetPlace, isKnownFolder, markFolders, PinButton, rememberPlace,
+} from "./file-explorer";
+import { webAddress, type ViewerPage } from "./intent-pages";
 import { watchScroll } from "./web-scroll";
 import { holdPlace, intentPages, placeReached, reportWebScroll, savedWebPlace, waitingPlace, WEB_SITES, webTabId, type WebPlace } from "./web-pages";
 import {
@@ -28,7 +32,7 @@ import {
   type BrowserFocusBridge,
   type BrowserPageBridge,
 } from "./web-shortcuts";
-import type { WorkspaceFileResult, rpcContract } from "./server";
+import type { AddressResult, rpcContract } from "./server";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -45,8 +49,8 @@ function setActiveMainView(next: ActiveMainView): void {
     currentMainView?.kind === next?.kind &&
     ((currentMainView?.kind === "file" &&
       next?.kind === "file" &&
-      currentMainView.path === next.path &&
-      currentMainView.root === next.root &&
+      currentMainView.address === next.address &&
+      currentMainView.canonical === next.canonical &&
       currentMainView.intentId === next.intentId) ||
       (currentMainView?.kind === "web" &&
         next?.kind === "web" &&
@@ -149,38 +153,10 @@ function parseMarkdownDocument(raw: string): ParsedMarkdownDocument {
   };
 }
 
-function resolveRelativeWorkspacePath(
-  markdownFilePath: string,
-  targetUrl: string,
-): string | null {
-  const trimmed = targetUrl.trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith("#") ||
-    trimmed.startsWith("/") ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
-  ) {
-    return null;
-  }
-  const cleanUrl = trimmed.split(/[?#]/)[0] ?? "";
-  if (!cleanUrl) return null;
-  const dirParts = markdownFilePath.split("/").slice(0, -1);
-  for (const part of cleanUrl.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (dirParts.length === 0) return null;
-      dirParts.pop();
-    } else {
-      dirParts.push(part);
-    }
-  }
-  return dirParts.length > 0 ? dirParts.join("/") : null;
-}
-
+/** Point the relative images of a document at the plugin's own route, by their alpha paths. */
 function rewriteRelativeMarkdownImages(
   markdownBody: string,
-  markdownFilePath: string,
-  intentId?: string,
+  documentAddress: string,
 ): string {
   return markdownBody.replace(
     /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g,
@@ -191,13 +167,9 @@ function rewriteRelativeMarkdownImages(
       } catch {
         // Keep as-is if not percent-encoded.
       }
-      const resolved = resolveRelativeWorkspacePath(
-        markdownFilePath,
-        decodedSrc,
-      );
+      const resolved = relativeAddress(documentAddress, decodedSrc);
       if (resolved === null) return full;
-      const params = new URLSearchParams({ path: resolved });
-      if (intentId !== undefined) params.set("intentId", intentId);
+      const params = new URLSearchParams({ address: resolved });
       const assetUrl = `/api/v1/plugins/duet-shell/http/asset?${params}`;
       return title !== undefined
         ? `![${alt}](${assetUrl} "${title}")`
@@ -275,26 +247,25 @@ const MARKDOWN_DOCUMENT_CSS = `
 export function useFilePageTitle({
   subPath,
 }: PluginNavPanelProps): ExperimentalPageTitle | null {
-  const { path: filePath } = decodeIntentSubPath(subPath);
-  if (!filePath) return { title: "File" };
-  const fileName = filePath.split("/").at(-1) ?? filePath;
+  const { path: address } = decodeIntentSubPath(subPath);
+  if (!address) return { title: "Project Files" };
+  const name = address.split("/").at(-1) ?? address;
   return {
-    title: filePath,
-    windowTitle: `${fileName} · Duet`,
+    title: address,
+    windowTitle: `${name} · Duet`,
   };
 }
 
 // BB caches highlighted source by the `path` prop alone, and plugins cannot pass
-// a cache key. A changed file (or the same relative path in another intent) would
+// a cache key. A changed file would
 // reuse stale lines and fail with "Line doesnt exist". The `<hash>/../` prefix
 // makes the key follow the content while keeping the file name and extension.
 function sourceCachePath(
-  intentId: string | undefined,
   path: string,
   content: string,
 ): string {
   let hash = 0x811c9dc5;
-  for (const char of `${intentId ?? ""}\0${path}\0${content}`) {
+  for (const char of `${path}\0${content}`) {
     hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193);
   }
   return `${(hash >>> 0).toString(36)}/../${path}`;
@@ -307,66 +278,52 @@ export function FileViewerPanel({ subPath }: PluginNavPanelProps) {
 
 function FileViewer({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
   const activeIntent = useActiveIntent();
-  const fileRequest = useMemo(() => decodeIntentSubPath(subPath), [subPath]);
-  const { path: filePath, intentId } = fileRequest;
-  const [file, setFile] = useState<WorkspaceFileResult | null>(null);
+  // The alpha path of a document or a folder. Without one, the map of the tab's folders.
+  const { path: address, intentId } = useMemo(() => decodeIntentSubPath(subPath), [subPath]);
+  const [file, setFile] = useState<AddressResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [documentRoot, setDocumentRoot] = useState<{ id: string; root: string } | null>(null);
   const documentIntentId = intentId ?? activeIntent?.id;
-  useEffect(() => {
-    if (!documentIntentId || (activeIntent?.id === documentIntentId && activeIntent.path)) return;
-    let current = true;
-    rpc.call("listIntents",null).then(({ intents }) => {
-      const tab = intents.find(i => i.id === documentIntentId);
-      if (current && tab?.path) setDocumentRoot({id:tab.id,root:tab.path});
-    }).catch(() => {});
-    return () => { current=false; };
-  },[rpc,documentIntentId,activeIntent]);
-  const alphaRoot = activeIntent && documentIntentId === activeIntent.id ? activeIntent.path :
-    documentRoot?.id === documentIntentId ? documentRoot?.root : undefined;
-  // The address has no root in it. If the ticket changes its first workspace, the same
-  // name would open another document, so this one closes and the new folder is shown.
-  const openedRoot = useRef<string | null | undefined>(undefined);
-  openedRoot.current ??= alphaRoot;
-  const root = openedRoot.current;
-  const moved = Boolean(filePath && documentIntentId && root && alphaRoot && alphaRoot !== root);
-  useEffect(() => {
-    if (moved) navigate.toPluginPanel("file", { subPath: intentSubPath(documentIntentId!, ""), replace: true });
-  }, [moved, navigate, documentIntentId]);
+  const canonical = file?.canonical;
   const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(
     "preview",
   );
 
   useEffect(() => {
-    // Until the folder is known, the document isn't a page of any tab.
-    if (!filePath || !documentIntentId || root === undefined) {
+    if (!documentIntentId) {
       setActiveMainView(null);
       return;
     }
-    setActiveMainView({ kind: "file", path: filePath, intentId: documentIntentId, root });
+    setActiveMainView({ kind: "file", address, intentId: documentIntentId, ...(canonical ? { canonical } : {}) });
     return () => {
       setActiveMainView(null);
     };
-  }, [documentIntentId, filePath, root]);
+  }, [documentIntentId, address, canonical]);
+
+  // The tree on the right starts at the head of the address and is unfolded down to it.
+  const treeRoot = address.split("/")[0] ?? "";
+  if (file?.kind === "directory") markFolders(file.entries);
+  // A folder is shown by the explorer: the map of the tab's folders on the left, its tree on the right.
+  const isFolder = address === "" || file?.kind === "directory" || (file === null && isKnownFolder(address));
+  useEffect(() => {
+    if (!documentIntentId) return;
+    if (error !== null) forgetPlace(documentIntentId, address);
+    else if (isFolder) rememberPlace(documentIntentId, address);
+  }, [documentIntentId, isFolder, address, error]);
 
   const resolvedRequest = useMemo(
-    () =>
-      filePath && documentIntentId && !moved
-        ? { path: filePath, intentId: documentIntentId, ...(root ? { root } : {}) }
-        : null,
-    [filePath, documentIntentId, root, moved],
+    () => address && documentIntentId ? { address, intentId: documentIntentId } : null,
+    [address, documentIntentId],
   );
 
   const requestSeqRef = useRef(0);
 
   const fetchDocument = useCallback(
-    (req: { path: string; intentId: string; root?: string }, mode: "initial" | "reload" | "refresh") => {
+    (req: { address: string; intentId: string }, mode: "initial" | "reload" | "refresh") => {
       const seq = ++requestSeqRef.current;
       if (mode !== "refresh") setIsLoading(true);
-      rpc.call("readWorkspaceFile", req).then(
+      rpc.call("openAddress", req).then(
         (result) => {
           if (seq !== requestSeqRef.current) return;
           if (mode === "initial") {
@@ -434,33 +391,32 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     const parsed = parseMarkdownDocument(file.content);
     return {
       frontmatter: parsed.frontmatter,
-      body: rewriteRelativeMarkdownImages(parsed.body, file.path, documentIntentId),
+      body: rewriteRelativeMarkdownImages(parsed.body, file.path),
     };
-  }, [isMarkdown, file, documentIntentId]);
+  }, [isMarkdown, file]);
 
-  if (!filePath) {
+  if (!documentIntentId) {
     return (
       <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
-        Select a file in Project Files to view it here.
+        Choose a tab to see its files.
       </div>
     );
   }
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-background text-foreground">
-      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-4 text-xs">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-3 text-xs">
         <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
-          <Icon name="File" className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate font-medium text-foreground">
-            {filePath}
-          </span>
-          {file !== null ? (
+          <Breadcrumb intentId={documentIntentId} address={address} />
+          {file !== null && file.kind !== "directory" ? (
             <span className="shrink-0 text-muted-foreground">
               · {formatByteSize(file.size)}
             </span>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {canonical ? <CopyAddressButton address={canonical} /> : null}
+          {canonical && activeIntent?.id === documentIntentId ? <PinButton tab={activeIntent} address={canonical} /> : null}
           {isMarkdown ? (
             <div
               role="group"
@@ -491,19 +447,39 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
               </button>
             </div>
           ) : null}
-          <button
+          {address ? <button
             type="button"
             onClick={loadFile}
-            title="Reload file from disk"
-            aria-label="Reload file from disk"
+            title="Reload from disk"
+            aria-label="Reload from disk"
             className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
-            <Icon name="RotateCw" className="size-3" aria-hidden="true" />
+            <Icon name="RotateCcw" className="size-3" aria-hidden="true" />
             <span>Reload</span>
-          </button>
+          </button> : null}
         </div>
       </div>
 
+      {isFolder ? (
+        <div className="flex min-h-0 flex-1">
+          <div className="flex w-72 shrink-0 flex-col border-r border-border">
+            <FolderMap intentId={documentIntentId} current={address} />
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col">
+            {error !== null ? (
+              <p role="alert" className="m-6 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+                {error}
+              </p>
+            ) : address ? (
+              <FolderTree key={treeRoot} intentId={documentIntentId} root={treeRoot} reveal={address} />
+            ) : (
+              <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
+                Choose a folder on the left.
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
       <div
         className="min-h-0 flex-1 overflow-auto"
         style={{ containerType: "inline-size" }}
@@ -518,9 +494,9 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
               {error}
             </p>
           </div>
-        ) : file === null || (isLoading && file.path !== filePath) ? (
+        ) : file === null || (isLoading && file.path !== address) ? (
           <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
-            Loading {filePath}…
+            Loading {address}…
           </div>
         ) : file.kind === "image" ? (
           <div className="flex min-h-full items-center justify-center p-6">
@@ -551,18 +527,18 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
                 ))}
               </dl>
             ) : null}
-            {documentIntentId && alphaRoot ? <AlphaDocument key={documentIntentId+":"+file.path} intentId={documentIntentId} root={alphaRoot} content={parsedMarkdown.body} /> :
-              <Markdown content={parsedMarkdown.body} />}
+            <AlphaDocument key={documentIntentId + ":" + file.path} intentId={documentIntentId} content={parsedMarkdown.body} />
           </div>
         ) : (
           <div className="min-h-full">
             <SourceCode
               content={file.content}
-              path={sourceCachePath(documentIntentId, file.path, file.content)}
+              path={sourceCachePath(file.path, file.content)}
             />
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
