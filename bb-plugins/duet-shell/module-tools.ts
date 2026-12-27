@@ -1,15 +1,16 @@
-// Duet modules for agents: the native `load_module` tool and the
-// `bb duet load-module` and `bb duet run` commands.
+// `bb duet load-module` and `bb duet run`.
 //
-// The thread decides everything: BB names the calling thread, the thread's
+// The CLI supplies the calling thread, the thread's
 // environment names the folder and the machine, and the host entry on that
 // machine confirms the folder is a Duet environment before it reads the
-// environment's module index. The agent supplies names only.
+// environment's module index. The index maps each name to the alpha path of the
+// module's source folder, which the Duet on that machine resolves; modules are
+// read and run there in place. The agent supplies names only.
 //
 // Limits, all from BB's plugin API (0.52):
 // - `bb duet` commands learn the calling thread from the CLI request, which BB
 //   does not verify; that thread routes the call and is not an isolation
-//   boundary. The native tool's thread is set by BB itself.
+//   boundary.
 // - A run is one host call: at most 30 minutes, output returned when the script
 //   ends (the last part only, if it is longer than one host answer carries), no
 //   stdin. Cancelling or timing out stops the script's whole process tree.
@@ -18,14 +19,13 @@
 // - `bb` inside a script gets BB_THREAD_ID, BB_PROJECT_ID and BB_ENVIRONMENT_ID
 //   for routing, without a thread token: BB sees an unverified CLI caller.
 // - A Godot window keeps the call open until it is closed.
-// - Tools and their changes reach provider sessions started after a reload.
+// - A load is one host call too: the map, not the module's text, must fit in one answer.
 
 import {
   cliCommand,
   PluginCliError,
   type BbPluginApi,
   type ExperimentalHostClient,
-  type PluginAgentToolResult,
 } from "@get-bb/plugin-sdk";
 import {
   moduleHostContract,
@@ -38,14 +38,7 @@ import {
 type Sdk = Pick<BbPluginApi["sdk"], "threads" | "environments">;
 type HostClient = ExperimentalHostClient<typeof moduleHostContract>;
 
-export const LOAD_MODULE_TOOL = "load_module";
-
-const DESCRIPTION =
-  "Load one of your Duet skill-modules by its exact name from the module catalog in your instructions. " +
-  "Returns the module's instructions, the folder its relative paths (references/, assets/, scripts/) resolve against, " +
-  "and the commands it offers for `bb duet run`. Pass the name only, never a path.";
-
-export interface ThreadEnvironment {
+interface ThreadEnvironment {
   threadId: string;
   projectId: string | null;
   environmentId: string;
@@ -79,37 +72,38 @@ export async function threadEnvironment(sdk: Sdk, threadId: string, signal?: Abo
   };
 }
 
-/**
- * Whether a folder has the shape of a Duet environment. This only decides
- * whether to offer the tool; the host entry confirms the folder itself.
- */
-export function looksLikeDuetEnvironment(path: string | null): boolean {
-  if (!path) return false;
-  const parts = path.split(/[\\/]+/).filter(Boolean);
-  const n = parts.length;
-  return (
-    (n >= 2 && parts[n - 2] === "agents") ||
-    (n >= 5 && parts[n - 5] === "workspaces" && parts[n - 4] === "bb")
-  );
-}
-
 function unwrap<T>(answer: HostAnswer<T>): T {
   if (!answer.ok) throw new ModuleToolError(answer.code, answer.message);
   return answer.value;
 }
 
+const plural = (count: number, one: string) => `${count} ${one}${count === 1 ? "" : "s"}`;
+
+/** The module's map as the agent reads it: paths and sizes, never the files' contents. */
 export function formatModule(module: LoadedModule): string {
+  const { entry } = module;
   const parts = [
     `Module: ${module.name}`,
     `Folder: ${module.folder}`,
-    "Resolve the module's relative paths (references/, assets/, scripts/) against this folder.",
+    `Entry: ${entry.path} (${plural(entry.bytes, "byte")}, ${plural(entry.lines, "line")})`,
+    `Read the whole entry file in order, from its first line to line ${entry.lines}, before acting on it; ` +
+      "if your reader truncates, continue in chunks. Relative paths in it start in the Folder printed above.",
   ];
+  if (module.references.length) {
+    parts.push("", "References (read when the entry file says so):");
+    for (const file of module.references) {
+      parts.push(`- ${file.path} (${plural(file.bytes, "byte")}, ${plural(file.lines, "line")})`);
+    }
+  }
+  if (module.materials.length) {
+    parts.push("", "Files (assets, templates and other materials the entry file names):");
+    for (const file of module.materials) parts.push(`- ${file.path} (${plural(file.bytes, "byte")})`);
+  }
   if (module.commands) parts.push("", module.commands);
-  parts.push("", "---", "", module.text);
-  return parts.join("\n");
+  return parts.join("\n") + "\n";
 }
 
-export async function loadFor(
+async function loadFor(
   sdk: Sdk,
   host: Pick<HostClient, "call">,
   threadId: string,
@@ -120,44 +114,6 @@ export async function loadFor(
   return unwrap(
     await host.call("loadModule", { environmentPath: environment.path, name }, { hostId: environment.hostId, signal }),
   );
-}
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-export function registerModuleTool(bb: Pick<BbPluginApi, "agents" | "sdk">, host: Pick<HostClient, "call">) {
-  bb.agents.registerTool({
-    name: LOAD_MODULE_TOOL,
-    description: DESCRIPTION,
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "The module's exact name, as listed in your module catalog." },
-      },
-      required: ["name"],
-      additionalProperties: false,
-    },
-    presentation: {
-      label: { pending: "Loading a Duet module", completed: "Loaded a Duet module" },
-    },
-    async execute(params, ctx): Promise<PluginAgentToolResult> {
-      const name = (params as { name?: unknown } | null)?.name;
-      if (typeof name !== "string" || name.length === 0) {
-        return { content: [{ type: "text", text: "Pass the module's name as `name`." }], isError: true };
-      }
-      try {
-        return formatModule(await loadFor(bb.sdk, host, ctx.threadId, name, ctx.signal));
-      } catch (error) {
-        return { content: [{ type: "text", text: message(error) }], isError: true };
-      }
-    },
-  });
-  // Offer the tool only in threads whose environment looks like a Duet agent folder.
-  bb.agents.configure((context) => ({
-    tools: looksLikeDuetEnvironment(context.environment.path) ? [LOAD_MODULE_TOOL] : [],
-    skills: [],
-  }));
 }
 
 function cliFailure(error: unknown): never {
@@ -199,15 +155,16 @@ export function runResult(outcome: RunOutcome, script: string): { exitCode: numb
 export function moduleCliCommands(sdk: Sdk, host: Pick<HostClient, "call">) {
   return {
     "load-module": cliCommand({
-      summary: "Print one of this thread's Duet modules, its folder, and its commands.",
+      summary: "Print where one of this thread's Duet modules lies: its entry file, references, files and commands.",
       description:
-        "For agents whose client has no load_module tool. The module comes from the calling thread's environment. " +
-        "Example: bb duet load-module notes",
-      positionals: [{ name: "module", description: "The module's exact name from your module catalog.", required: true }],
+        "Use <bundle>:<module> from this thread's catalog. Prints absolute paths with sizes on the thread's machine, " +
+        "not the module's text: read the entry file whole. Relative paths start in the printed folder. " +
+        "Example: bb duet load-module writing:notes",
+      positionals: [{ name: "module", description: "Full name from the catalog: <bundle>:<module>.", required: true }],
       async run({ positionals }, { threadId, signal }) {
         try {
           const loaded = await loadFor(sdk, host, callingThread(threadId), positionals.module, signal);
-          return { exitCode: 0, stdout: formatModule(loaded) + (loaded.text.endsWith("\n") ? "" : "\n") };
+          return { exitCode: 0, stdout: formatModule(loaded) };
         } catch (error) {
           cliFailure(error);
         }
@@ -222,9 +179,9 @@ export function moduleCliCommands(sdk: Sdk, host: Pick<HostClient, "call">) {
         "resolves @Project/file and --path=@Project/file before launch. Use @@ for a literal leading @. There is no stdin. " +
         `Output is shown when the script ends; a run is stopped after ${RUN_LIMIT_MS / 60_000} minutes, ` +
         "and a Godot window keeps it open until closed. Give your shell command a long enough timeout or run it in the background. " +
-        "Example: bb duet run notes build.py -- --root @ABC007",
+        "Example: bb duet run writing:notes build.py -- --root @ABC007",
       positionals: [
-        { name: "module", description: "The module's exact name from your module catalog.", required: true },
+        { name: "module", description: "Full name from the catalog: <bundle>:<module>.", required: true },
         { name: "script", description: "A file name in the module's scripts folder, or a Godot project folder there.", required: true },
       ],
       passthrough: true,

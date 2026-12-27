@@ -3,20 +3,17 @@ import test from "node:test";
 import { defineCli } from "@get-bb/plugin-sdk";
 import type { HostAnswer, LoadedModule, RunOutcome } from "./module-contract.ts";
 import { RUN_LIMIT_MS } from "./module-contract.ts";
-import {
-  LOAD_MODULE_TOOL,
-  looksLikeDuetEnvironment,
-  moduleCliCommands,
-  registerModuleTool,
-  runResult,
-} from "./module-tools.ts";
+import { moduleCliCommands, runResult } from "./module-tools.ts";
 
 const ENV_PATH = "/home/u/DuetData/workspaces/bb/ABC/ABC007/Редактор";
+const FOLDER = "/Users/u/Dropbox/Lab/instructions/writing/modules/notes";
 const loaded: LoadedModule = {
-  name: "notes",
-  folder: "/home/u/DuetData/modules/" + "a".repeat(64) + "/notes",
-  text: "# Notes\n",
-  commands: "Commands (run with `bb duet run`):\n- `bb duet run notes build.py -- [args...]`",
+  name: "writing:notes",
+  folder: FOLDER,
+  entry: { path: FOLDER + "/main.md", bytes: 1234, lines: 56 },
+  references: [{ path: FOLDER + "/references/guide.md", bytes: 1, lines: 1 }],
+  materials: [{ path: FOLDER + "/assets/nested/logo.png", bytes: 2048 }, { path: FOLDER + "/templates/letter.md", bytes: 10 }],
+  commands: "Commands (run with `bb duet run`):\n- `bb duet run writing:notes build.py -- [args...]`",
 };
 
 function fixture(answer: HostAnswer<unknown> = { ok: true, value: loaded }) {
@@ -42,60 +39,52 @@ function cli(f: ReturnType<typeof fixture>) {
   return defineCli({ name: "duet", summary: "test", usageErrorExitCode: 2, commands: moduleCliCommands(f.sdk, f.host) });
 }
 
-test("the tool is offered only in environments shaped like Duet agent folders", () => {
-  equal(looksLikeDuetEnvironment(ENV_PATH), true);
-  equal(looksLikeDuetEnvironment("/home/u/DuetData/agents/Редактор"), true);
-  equal(looksLikeDuetEnvironment("C:\\Users\\u\\DuetData\\agents\\Editor"), true);
-  equal(looksLikeDuetEnvironment("/home/u/code/app"), false);
-  equal(looksLikeDuetEnvironment(null), false);
-});
-
-test("load_module reads from the calling thread's environment on its machine, by name only", async () => {
+test("load-module resolves a name on the thread's machine and prints a compact map, not the module's text", async () => {
   const f = fixture();
-  let tool: any;
-  let configure: any;
-  registerModuleTool(
-    {
-      sdk: f.sdk,
-      agents: { registerTool: (t: unknown) => (tool = t), configure: (c: unknown) => (configure = c) },
-    } as any,
-    f.host,
-  );
-  equal(tool.name, LOAD_MODULE_TOOL);
-  deepStrictEqual(tool.parameters.required, ["name"]);
-  deepStrictEqual(configure({ environment: { path: ENV_PATH } }), { tools: [LOAD_MODULE_TOOL], skills: [] });
-  deepStrictEqual(configure({ environment: { path: "/tmp/x" } }), { tools: [], skills: [] });
-
-  const signal = new AbortController().signal;
-  const text = await tool.execute({ name: "notes" }, { threadId: "thr_a", projectId: "proj_a", signal });
-  deepStrictEqual(f.calls, [
-    { method: "loadModule", input: { environmentPath: ENV_PATH, name: "notes" }, options: { hostId: "host_far", signal } },
-  ]);
-  match(text, /^Module: notes\nFolder: \/home\/u\/DuetData\/modules\/a{64}\/notes\n/);
-  match(text, /bb duet run notes build\.py/);
-  match(text, /---\n\n# Notes\n$/);
-
-  const missing = await tool.execute({}, { threadId: "thr_a", projectId: "proj_a", signal });
-  equal(missing.isError, true);
-  const none = await tool.execute({ name: "notes" }, { threadId: "thr_none", projectId: "proj_a", signal });
-  equal(none.isError, true);
-  match(none.content[0].text, /no environment/);
-});
-
-test("a host refusal reaches the agent as an error with its message", async () => {
-  const f = fixture({ ok: false, code: "unknown_module", message: 'This environment has no module "x".' });
-  let tool: any;
-  registerModuleTool({ sdk: f.sdk, agents: { registerTool: (t: unknown) => (tool = t), configure() {} } } as any, f.host);
-  const result = await tool.execute({ name: "x" }, { threadId: "thr_a", projectId: "proj_a", signal: new AbortController().signal });
-  deepStrictEqual(result, { content: [{ type: "text", text: 'This environment has no module "x".' }], isError: true });
-});
-
-test("bb duet load-module prints the same text and needs a calling thread", async () => {
-  const f = fixture();
-  const result = await cli(f).run(["load-module", "notes"], { threadId: "thr_a" });
+  const result = await cli(f).run(["load-module", "writing:notes"], { threadId: "thr_a" });
   equal(result.exitCode, 0);
-  match(result.stdout ?? "", /^Module: notes\n/);
-  const outside = await cli(f).run(["load-module", "notes"], {});
+  equal(f.calls.length, 1);
+  equal(f.calls[0].method, "loadModule");
+  deepStrictEqual(f.calls[0].input, { environmentPath: ENV_PATH, name: "writing:notes" });
+  equal(f.calls[0].options.hostId, "host_far");
+  equal(result.stdout, [
+    "Module: writing:notes",
+    `Folder: ${FOLDER}`,
+    `Entry: ${FOLDER}/main.md (1234 bytes, 56 lines)`,
+    "Read the whole entry file in order, from its first line to line 56, before acting on it; " +
+      "if your reader truncates, continue in chunks. Relative paths in it start in the Folder printed above.",
+    "",
+    "References (read when the entry file says so):",
+    `- ${FOLDER}/references/guide.md (1 byte, 1 line)`,
+    "",
+    "Files (assets, templates and other materials the entry file names):",
+    `- ${FOLDER}/assets/nested/logo.png (2048 bytes)`,
+    `- ${FOLDER}/templates/letter.md (10 bytes)`,
+    "",
+    "Commands (run with `bb duet run`):",
+    "- `bb duet run writing:notes build.py -- [args...]`",
+    "",
+  ].join("\n"));
+  const bare = fixture({ ok: true, value: { ...loaded, references: [], materials: [], commands: "" } });
+  const short = (await cli(bare).run(["load-module", "writing:notes"], { threadId: "thr_a" })).stdout ?? "";
+  equal(short.split("\n").length, 5);
+  equal(/References|Files|Commands/.test(short), false);
+});
+
+test("load-module reports a host refusal and rejects missing names and environments", async () => {
+  const f = fixture({ ok: false, code: "bad_name", message: 'Expected <bundle>:<module>. Use "writing:notes" instead.' });
+  const result = await cli(f).run(["load-module", "notes"], { threadId: "thr_a" });
+  equal(result.exitCode, 1);
+  match(result.stderr ?? "", /Use "writing:notes"/);
+  const run = await cli(f).run(["run", "notes", "build.py"], { threadId: "thr_a" });
+  equal(run.exitCode, 1);
+  match(run.stderr ?? "", /Use "writing:notes"/);
+  const missing = await cli(f).run(["load-module"], { threadId: "thr_a" });
+  equal(missing.exitCode, 2);
+  const none = await cli(f).run(["load-module", "writing:notes"], { threadId: "thr_none" });
+  equal(none.exitCode, 1);
+  match(none.stderr ?? "", /no environment/);
+  const outside = await cli(f).run(["load-module", "writing:notes"], {});
   equal(outside.exitCode, 1);
   match(outside.stderr ?? "", /Run this from a BB thread/);
 });
@@ -104,20 +93,20 @@ test("bb duet run passes everything after -- to the script and nothing to the ru
   const outcome: RunOutcome = { kind: "exited", exitCode: 3, stdout: "out\n", stderr: "err\n", truncated: false };
   const f = fixture({ ok: true, value: outcome });
   const result = await cli(f).run(
-    ["run", "notes", "build.py", "--", "--root", "a b", "--", "--allow-all"],
+    ["run", "writing:notes", "build.py", "--", "--root", "a b", "--", "--allow-all"],
     { threadId: "thr_a", projectId: "proj_a", cwd: "/elsewhere" },
   );
   deepStrictEqual(result, { exitCode: 3, stdout: "out\n", stderr: "err\n" });
   deepStrictEqual(f.calls[0].input, {
     environmentPath: ENV_PATH,
-    name: "notes",
+    name: "writing:notes",
     script: "build.py",
     args: ["--root", "a b", "--", "--allow-all"],
     thread: { threadId: "thr_a", projectId: "proj_a", environmentId: "env_a" },
   });
   deepStrictEqual(f.calls[0].options.hostId, "host_far");
   equal(f.calls[0].options.timeoutMs, RUN_LIMIT_MS);
-  const usage = await cli(f).run(["run", "notes"], { threadId: "thr_a" });
+  const usage = await cli(f).run(["run", "writing:notes"], { threadId: "thr_a" });
   equal(usage.exitCode, 2);
 });
 

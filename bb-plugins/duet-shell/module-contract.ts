@@ -14,10 +14,22 @@ export interface ModuleTarget {
   name: string;
 }
 
+export interface FileFacts {
+  path: string;
+  bytes: number;
+  /** Lines, counting a last line without a line feed. */
+  lines: number;
+}
+
+/** A map of a module read in place: absolute paths and sizes, never the files' contents. */
 export interface LoadedModule {
   name: string;
+  /** The module's source folder, the base for relative paths in its text. */
   folder: string;
-  text: string;
+  entry: FileFacts;
+  references: FileFacts[];
+  /** Other public files: assets, templates, any other folder. Sizes only. */
+  materials: { path: string; bytes: number }[];
   commands: string;
 }
 

@@ -3,7 +3,7 @@ import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, spawnThread } from "./duet-spawn";
 import { moduleHostContract } from "./module-contract";
-import { moduleCliCommands, registerModuleTool } from "./module-tools";
+import { moduleCliCommands } from "./module-tools";
 import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -456,7 +456,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Duet modules are read and run by the host entry on the calling thread's machine.
   const moduleHost = bb.hosts.experimental_client({ contract: moduleHostContract });
-  registerModuleTool(bb, moduleHost);
 
   bb.cli.register(
     createDuetCli(bb.sdk, async () => {

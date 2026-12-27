@@ -1,7 +1,7 @@
 // Runs real uv and Deno in a temporary Duet data folder; skips a runner that is not installed.
 import { deepStrictEqual, equal, match, rejects } from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { experimental_spawnPortableOutputProcess } from "@get-bb/plugin-sdk/host";
@@ -9,19 +9,29 @@ import type { RunOutcome, RunRequest } from "./module-contract.ts";
 import { loadModule, moduleArguments, runScript } from "./module-host.ts";
 import { runResult } from "./module-tools.ts";
 import { duetFixture } from "./module-fixture.ts";
+import { DuetError } from "./duet-api.ts";
+
+/** Every entry below `folder` with its size and modification time. */
+async function tree(folder: string): Promise<string[]> {
+  const entries = await readdir(folder, { recursive: true });
+  return Promise.all(entries.sort().map(async entry => {
+    const stats = await lstat(join(folder, entry));
+    return `${entry} ${stats.size} ${stats.mtimeMs}`;
+  }));
+}
 
 const has = (command: string) => spawnSync(command, ["--version"], { stdio: "ignore" }).status === 0;
 const thread = { threadId: "thr_test", projectId: "proj_test", environmentId: "env_test" };
 
 function request(environmentPath: string, script: string, args: string[] = []): RunRequest {
-  return { environmentPath, name: "notes", script, args, thread };
+  return { environmentPath, name: "writing:notes", script, args, thread };
 }
 
 async function run(f: Awaited<ReturnType<typeof duetFixture>>, script: string, args: string[] = [], extra = {}) {
   const answer = await runScript({
     request: request(f.environment, script, args),
     duetDataPath: f.duetData,
-    locate: async () => { throw new Error("unexpected path lookup"); },
+    locate: f.locate,
     spawner: experimental_spawnPortableOutputProcess,
     signal: new AbortController().signal,
     ...extra,
@@ -44,21 +54,72 @@ function alive(pid: number) {
   }
 }
 
-test("load returns the module text, its real folder, and its commands", async () => {
+test("load returns the module's map from its source folder, never its text", async t => {
   const f = await duetFixture();
-  try {
-    const answer = await loadModule({ environmentPath: f.environment, name: "notes" }, f.duetData);
-    if (!answer.ok) throw new Error(answer.message);
-    equal(answer.value.folder, f.module);
-    match(answer.value.text, /# Notes/);
-    match(answer.value.commands, /bb duet run notes build\.py/);
-    const refused = await loadModule({ environmentPath: f.environment, name: "hidden" }, f.duetData);
-    deepStrictEqual(refused.ok ? null : refused.code, "unknown_module");
-    const outside = await loadModule({ environmentPath: f.root, name: "notes" }, f.duetData);
-    deepStrictEqual(outside.ok ? null : outside.code, "not_duet_environment");
-  } finally {
-    await f.cleanup();
+  t.after(f.cleanup);
+  await mkdir(join(f.module, "references"));
+  await writeFile(join(f.module, "references", "guide.md"), "a\nb");
+  const answer = await loadModule({ environmentPath: f.environment, name: "writing:notes" }, f.duetData, f.locate);
+  if (!answer.ok) throw new Error(answer.message);
+  deepStrictEqual(answer.value, {
+    name: "writing:notes",
+    folder: f.module,
+    entry: { path: join(f.module, "main.md"), bytes: Buffer.byteLength("---\nname: notes\n---\n\n# Notes\n"), lines: 5 },
+    references: [{ path: join(f.module, "references", "guide.md"), bytes: 3, lines: 2 }],
+    materials: [],
+    commands: answer.value.commands,
+  });
+  match(answer.value.commands, /bb duet run writing:notes build\.py/);
+  equal(JSON.stringify(answer.value).includes("# Notes"), false);
+  const refused = await loadModule({ environmentPath: f.environment, name: "writing:hidden" }, f.duetData, f.locate);
+  deepStrictEqual(refused.ok ? null : refused.code, "unknown_module");
+  const outside = await loadModule({ environmentPath: f.root, name: "writing:notes" }, f.duetData, f.locate);
+  deepStrictEqual(outside.ok ? null : outside.code, "not_duet_environment");
+  const unreachable = await loadModule({ environmentPath: f.environment, name: "writing:notes" }, f.duetData,
+    async () => { throw new DuetError("Duet is unreachable: connect ECONNREFUSED", null); });
+  deepStrictEqual(unreachable.ok ? null : [unreachable.code, unreachable.message],
+    ["resolve_failed", "Duet is unreachable: connect ECONNREFUSED"]);
+});
+
+test("a map larger than one host answer is a clear refusal", async t => {
+  const f = await duetFixture();
+  t.after(f.cleanup);
+  const assets = join(f.module, "assets");
+  await mkdir(assets);
+  // Long names make the map large with few files.
+  const long = "x".repeat(240);
+  for (let start = 0; start < 20_000; start += 500) {
+    await Promise.all(Array.from({ length: 500 }, (_, i) => writeFile(join(assets, `${long}-${start + i}.txt`), "")));
   }
+  const answer = await loadModule({ environmentPath: f.environment, name: "writing:notes" }, f.duetData, f.locate);
+  deepStrictEqual(answer.ok ? null : answer.code, "too_large");
+  if (!answer.ok) match(answer.message, /20001 files.*larger than one BB host answer carries/);
+});
+
+test("loading and running read the source folder and write nothing into it", { skip: !has("uv") }, async t => {
+  const f = await duetFixture();
+  t.after(f.cleanup);
+  const before = await tree(f.module);
+  const loaded = await loadModule({ environmentPath: f.workspace, name: "writing:notes" }, f.duetData, f.locate);
+  equal(loaded.ok, true);
+  equal(exited(await run(f, "build.py")).stdout.trim(), "hi");
+  if (has("deno")) equal(exited(await run(f, "gather.ts")).stdout.trim(), "1");
+  deepStrictEqual(await tree(f.module), before);
+});
+
+test("run rejects short names before path resolution or script execution", async t => {
+  const f = await duetFixture();
+  t.after(f.cleanup);
+  const result = await runScript({
+    request: { ...request(f.environment, "build.py", ["@X"]), name: "notes" },
+    duetDataPath: f.duetData,
+    locate: async () => { throw new Error("must not resolve anything"); },
+    spawner: () => { throw new Error("must not spawn"); },
+    signal: new AbortController().signal,
+  });
+  if (result.ok) throw new Error("short name accepted");
+  equal(result.code, "bad_name");
+  match(result.message, /Use "writing:notes"/);
 });
 
 test("Python runs with uv as a script, imports from the module root, and gets argv intact", { skip: !has("uv") }, async () => {
@@ -181,7 +242,9 @@ test("an unresolved address stops the run before the host spawns anything", asyn
     const response = await runScript({
       request: request(f.workspace, "game", ["@Missing/File.md"]),
       duetDataPath: f.duetData,
-      locate: async ([address]) => [{ address, error: "Unknown project", code: "unknown_head" }],
+      locate: async addresses => addresses[0] === "@Missing/File.md"
+        ? [{ address: addresses[0], error: "Unknown project", code: "unknown_head" }]
+        : f.locate(addresses),
       spawner: () => { throw new Error("must not spawn"); },
       signal: new AbortController().signal,
     });

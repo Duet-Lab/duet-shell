@@ -1,21 +1,20 @@
 // What the host entry does for Duet modules, apart from BB's wiring.
 
 import { isAbsolute } from "node:path";
-import { DuetError, type PathResult } from "./duet-api.ts";
+import { DuetError } from "./duet-api.ts";
 import type { HostAnswer, LoadedModule, ModuleTarget, RunOutcome, RunRequest } from "./module-contract.ts";
 import { RUN_HOST_DEADLINE_MS } from "./module-contract.ts";
-import { runToCompletion, type Spawner } from "./module-runner.ts";
+import { ANSWER_LIMIT_BYTES, runToCompletion, type Spawner } from "./module-runner.ts";
 import {
   describeCommands,
   listCommands,
   locateModule,
+  mapModule,
   ModuleError,
   planRun,
-  readModuleEntry,
   verifyEnvironment,
+  type Locate,
 } from "./module-store.ts";
-
-type Locate = (addresses: readonly string[]) => Promise<PathResult[]>;
 
 /** Expand whole arguments and option values only. Never tokenize or evaluate shell text. */
 export async function moduleArguments(argv: readonly string[], locate: Locate): Promise<string[]> {
@@ -55,16 +54,32 @@ async function answer<T>(work: () => Promise<T>): Promise<HostAnswer<T>> {
   }
 }
 
-async function target(request: ModuleTarget, duetDataPath: string) {
-  const { environment, duetData } = await verifyEnvironment(request.environmentPath, duetDataPath);
-  return { environment, module: await locateModule(environment, duetData, request.name) };
+async function target(request: ModuleTarget, duetDataPath: string, locate: Locate) {
+  const { environment } = await verifyEnvironment(request.environmentPath, duetDataPath);
+  return { environment, module: await locateModule(environment, request.name, locate) };
 }
 
-export function loadModule(request: ModuleTarget, duetDataPath: string): Promise<HostAnswer<LoadedModule>> {
+/** The module's map: where its files are on this machine and how large, never what they say. */
+export function loadModule(request: ModuleTarget, duetDataPath: string, locate: Locate): Promise<HostAnswer<LoadedModule>> {
   return answer(async () => {
-    const { module } = await target(request, duetDataPath);
-    const [text, commands] = await Promise.all([readModuleEntry(module), listCommands(module)]);
-    return { name: module.name, folder: module.folder, text, commands: await describeCommands(module, commands) };
+    const { module } = await target(request, duetDataPath, locate);
+    const [map, commands] = await Promise.all([mapModule(module), listCommands(module)]);
+    const loaded: LoadedModule = {
+      name: module.name,
+      folder: module.folder,
+      ...map,
+      commands: await describeCommands(module, commands),
+    };
+    const size = Buffer.byteLength(JSON.stringify(loaded));
+    if (size > ANSWER_LIMIT_BYTES) {
+      const files = 1 + map.references.length + map.materials.length;
+      throw new ModuleError(
+        "too_large",
+        `The map of module "${module.name}" (${files} files, ${size} bytes) is larger than one BB host answer carries ` +
+          `(${ANSWER_LIMIT_BYTES} bytes). Move files the agent does not open into tests/, spec/ or scripts/ of ${module.folder}.`,
+      );
+    }
+    return loaded;
   });
 }
 
@@ -79,7 +94,7 @@ export function runScript(args: {
 }): Promise<HostAnswer<RunOutcome>> {
   const { request } = args;
   return answer(async () => {
-    const { environment, module } = await target(request, args.duetDataPath);
+    const { environment, module } = await target(request, args.duetDataPath, args.locate);
     const argv = await moduleArguments(request.args, args.locate);
     const plan = await planRun(module, request.script, argv);
     const env: NodeJS.ProcessEnv = {

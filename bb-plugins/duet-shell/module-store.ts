@@ -1,24 +1,35 @@
 // Duet skill-modules as the machine that runs a thread sees them.
 //
 // Every Duet environment folder in BB carries `.duet/modules.json`
-// (`{"modules": {"<name>": "<key>"}}`), and the modules themselves live in
-// `<duetDataPath>/modules/<key>/<name>/`. A module is reached only by its exact
-// name in the index of the environment it is asked from: never by a path, never
-// by a name looked up across the whole store, and never through a symbolic link.
+// (`{"modules": {"<bundle>:<name>": "@<Project>/instructions/<bundle>/modules/<name>"}}`).
+// A module is read and run in place, in its bundle's source folder, which the
+// local Duet resolves from that alpha path. A module is reached only by its
+// exact name in the index of the environment it is asked from: never by a path
+// the agent gives, never by a name looked up elsewhere, and never through a
+// symbolic link inside the project (the project folder itself may sit behind one).
 
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { hostname } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { PathResult } from "./duet-api.ts";
+import type { FileFacts } from "./module-contract.ts";
 
 export const MODULE_INDEX = join(".duet", "modules.json");
-export const MODULE_ENTRY = "SKILL.md";
+/** Exactly one entry, read as written. */
+export const ENTRY_FILES = ["main.md", "SKILL.md"] as const;
 export const SCRIPTS_DIR = "scripts";
+export const REFERENCES_DIR = "references";
 
-const KEY = /^[0-9a-f]{64}$/;
 // Names as Duet writes them for agents and modules: Python's `\w[\w.-]*`, in NFC.
 const NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$/u;
-const MAX_ENTRY_BYTES = 1024 * 1024;
 const MAX_INDEX_BYTES = 1024 * 1024;
 const MAX_SNIFF_BYTES = 64 * 1024;
+/** Folders the map leaves out: scripts are shown as commands; the rest is for the module's authors. */
+const UNLISTED_TOP = new Set([SCRIPTS_DIR, "tests", "evals", "spec", "parts"]);
+/** Tool caches anywhere in the module; dot-entries are left out as well. */
+const UNLISTED_ANYWHERE = new Set(["__pycache__", "node_modules"]);
+
+export type Locate = (addresses: readonly string[]) => Promise<PathResult[]>;
 
 /** A refusal the agent can act on; the message is shown to it as is. */
 export class ModuleError extends Error {
@@ -30,7 +41,8 @@ export class ModuleError extends Error {
 }
 
 export function isModuleName(name: string): boolean {
-  return NAME.test(name) && name === name.normalize("NFC");
+  const parts = name.split(":");
+  return parts.length === 2 && parts.every(part => NAME.test(part)) && name === name.normalize("NFC");
 }
 
 /** A script name: a file name with an extension, or a folder name, never a path. */
@@ -110,78 +122,207 @@ export async function verifyEnvironment(
   return { environment: current, duetData };
 }
 
-/** The environment's module index: names to keys, as written. */
+/** The source folder of `<bundle>:<name>`, as Duet's builder must write it. */
+function sourceSegments(name: string): string[] {
+  const [bundle, module] = name.split(":");
+  return ["instructions", bundle, "modules", module];
+}
+
+/** `@<Project>/instructions/<bundle>/modules/<name>`, with nothing else in the address. */
+export function isModuleAddress(name: string, address: string): boolean {
+  if (address !== address.normalize("NFC") || !address.startsWith("@")) return false;
+  const [head, ...rest] = address.slice(1).split("/");
+  return (
+    head !== "" && head !== "." && head !== ".." && !/[\\\p{Cc}]/u.test(head) &&
+    rest.join("/") === sourceSegments(name).join("/")
+  );
+}
+
+/** The environment's module index: full names to alpha paths of their source folders, as written. */
 export async function readIndex(environment: string): Promise<Map<string, string>> {
-  await entry(join(environment, ".duet"), "directory", "The environment's .duet folder");
   const indexPath = join(environment, MODULE_INDEX);
-  await entry(indexPath, "file", "The environment's module index");
-  const raw = await readFile(indexPath);
+  let raw: Buffer;
+  try {
+    await entry(join(environment, ".duet"), "directory", "The environment's .duet folder");
+    await entry(indexPath, "file", "The environment's module index");
+    raw = await readFile(indexPath);
+  } catch (error) {
+    if (error instanceof ModuleError && error.code === "missing") {
+      throw new ModuleError("missing", `No module index at ${indexPath}. Redeploy this agent's instructions.`);
+    }
+    throw error;
+  }
   if (raw.byteLength > MAX_INDEX_BYTES) {
     throw new ModuleError("bad_index", `The module index is too large: ${indexPath}`);
   }
   let data: unknown;
   try {
-    data = JSON.parse(raw.toString("utf8"));
+    data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
   } catch {
-    throw new ModuleError("bad_index", `The module index is not valid JSON: ${indexPath}`);
+    throw new ModuleError("bad_index", `Invalid JSON in ${indexPath}. Redeploy this agent's instructions.`);
   }
   const modules = (data as { modules?: unknown } | null)?.modules;
   if (typeof modules !== "object" || modules === null || Array.isArray(modules)) {
-    throw new ModuleError("bad_index", `The module index has no "modules" object: ${indexPath}`);
+    throw new ModuleError("bad_index", `Missing "modules" object in ${indexPath}. Redeploy this agent's instructions.`);
   }
   const index = new Map<string, string>();
-  for (const [name, key] of Object.entries(modules)) {
-    if (!isModuleName(name) || typeof key !== "string" || !KEY.test(key)) {
-      throw new ModuleError("bad_index", `The module index has an invalid entry "${name}": ${indexPath}`);
+  for (const [name, address] of Object.entries(modules)) {
+    if (NAME.test(name) || (typeof address === "string" && /^[0-9a-f]{64}$/.test(address))) {
+      throw new ModuleError(
+        "bad_index",
+        `Outdated module index at ${indexPath}: "${name}" is not mapped from <bundle>:<module> to its source folder. ` +
+          "Redeploy this agent's instructions before retrying.",
+      );
     }
-    index.set(name, key);
+    if (!isModuleName(name)) {
+      throw new ModuleError("bad_index", `Invalid module name "${name}" in ${indexPath}. Redeploy this agent's instructions.`);
+    }
+    if (typeof address !== "string" || !isModuleAddress(name, address)) {
+      throw new ModuleError(
+        "bad_index",
+        `Module "${name}" in ${indexPath} must point to @<Project>/${sourceSegments(name).join("/")}, ` +
+          `not ${JSON.stringify(address)}. Redeploy this agent's instructions.`,
+      );
+    }
+    index.set(name, address);
   }
   return index;
 }
 
 export interface ModuleLocation {
   name: string;
-  key: string;
-  /** Real path of the module's folder, the base for its relative resources. */
+  /** The alpha path of the module's source folder, from the environment's index. */
+  address: string;
+  /** Absolute path of the source folder on this machine, the base for its relative resources. */
   folder: string;
+  /** The module's entry file name in that folder. */
+  entry: (typeof ENTRY_FILES)[number];
 }
 
-/** Find `name` in the environment's index and confirm its folder in the store. */
-export async function locateModule(
-  environment: string,
-  duetData: string,
-  requested: string,
-): Promise<ModuleLocation> {
+/** Find `name` in the environment's index, resolve its source folder here, and confirm it. */
+export async function locateModule(environment: string, requested: string, locate: Locate): Promise<ModuleLocation> {
   const name = requested.normalize("NFC");
-  if (!isModuleName(name)) {
-    throw new ModuleError("bad_name", `"${name}" is not a module name. Pass the name exactly as the module catalog gives it, not a path.`);
-  }
   const index = await readIndex(environment);
-  const key = index.get(name);
-  if (key === undefined) {
+  const address = index.get(name);
+  if (address === undefined) {
     const known = [...index.keys()].sort();
+    const leaf = name.split(":").at(-1);
+    const matches = leaf ? known.filter(id => id.endsWith(":" + leaf)) : [];
+    const hint = matches.length === 1 && NAME.test(name)
+      ? `Use "${matches[0]}" instead.`
+      : matches.length > 0
+        ? `Check the intended bundle. Matching modules: ${matches.join(", ")}.`
+        : known.length
+          ? `Available: ${known.join(", ")}.`
+          : "This environment has no modules.";
+    if (!isModuleName(name)) {
+      throw new ModuleError("bad_name", `Invalid module name ${JSON.stringify(name)}. Expected <bundle>:<module>, not a short name or path. ${hint}`);
+    }
+    throw new ModuleError("unknown_module", `This environment has no module "${name}". ${hint}`);
+  }
+  const where = `on this machine (${hostname()})`;
+  const [found] = await locate([address]);
+  if (!found || found.address.normalize("NFC") !== address) {
+    throw new ModuleError("invalid_resolution", `Duet did not return a matching path for ${address} (module "${name}").`);
+  }
+  if ("error" in found) {
+    throw new ModuleError(found.code, `Module "${name}": Duet cannot resolve ${address} ${where}: ${found.error}`);
+  }
+  if (typeof found.path !== "string" || !isAbsolute(found.path) || typeof found.root !== "string" || !isAbsolute(found.root)) {
+    throw new ModuleError("invalid_resolution", `Duet did not return an absolute path for ${address} (module "${name}").`);
+  }
+  const below = segmentsBelow(found.root, found.path);
+  const expected = sourceSegments(name);
+  if (below === null || below.map(part => part.normalize("NFC")).join("/") !== expected.join("/")) {
     throw new ModuleError(
-      "unknown_module",
-      `This environment has no module "${name}".` +
-        (known.length > 0 ? ` Available: ${known.join(", ")}.` : " Its module index is empty."),
+      "outside_project",
+      `Duet resolved ${address} to ${found.path}, which is not ${expected.join("/")} inside its project folder ${found.root}.`,
     );
   }
-  let current = duetData;
-  for (const part of ["modules", key, name]) {
-    current = join(current, part);
-    await entry(current, "directory", `The folder of module "${name}"`);
+  if (!found.exists) {
+    throw new ModuleError(
+      "missing",
+      `The source folder of module "${name}" (${address}) does not exist ${where}: ${found.path}. ` +
+        "Check that the project is synced to this machine, or redeploy this agent's instructions.",
+    );
   }
-  await entry(join(current, MODULE_ENTRY), "file", `The ${MODULE_ENTRY} of module "${name}"`);
-  return { name, key, folder: current };
+  // The project folder may be reached through a link (a synced drive); nothing below it may be one.
+  let folder = found.root;
+  for (const part of below) {
+    folder = join(folder, part);
+    await entry(folder, "directory", `The source folder of module "${name}"`);
+  }
+  const present: (typeof ENTRY_FILES)[number][] = [];
+  for (const file of ENTRY_FILES) {
+    const stats = await lstat(join(folder, file)).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (stats === null) continue;
+    await entry(join(folder, file), "file", `The ${file} of module "${name}"`);
+    present.push(file);
+  }
+  if (present.length !== 1) {
+    throw new ModuleError(
+      present.length ? "ambiguous_entry" : "missing",
+      present.length
+        ? `Module "${name}" has both main.md and SKILL.md in ${folder}; a module has exactly one entry file.`
+        : `Module "${name}" has neither main.md nor SKILL.md in ${folder}.`,
+    );
+  }
+  return { name, address, folder, entry: present[0] };
 }
 
-export async function readModuleEntry(module: ModuleLocation): Promise<string> {
-  const path = join(module.folder, MODULE_ENTRY);
+export interface ModuleMap {
+  entry: FileFacts;
+  references: FileFacts[];
+  materials: { path: string; bytes: number }[];
+}
+
+/** Line feeds, plus one for a last line without one. */
+export function countLines(raw: Uint8Array): number {
+  let lines = 0;
+  for (const byte of raw) if (byte === 0x0a) lines++;
+  return raw.byteLength > 0 && raw[raw.byteLength - 1] !== 0x0a ? lines + 1 : lines;
+}
+
+async function facts(path: string): Promise<FileFacts> {
   const raw = await readFile(path);
-  if (raw.byteLength > MAX_ENTRY_BYTES) {
-    throw new ModuleError("too_large", `${MODULE_ENTRY} of module "${module.name}" is larger than 1 MiB.`);
-  }
-  return raw.toString("utf8");
+  return { path, bytes: raw.byteLength, lines: countLines(raw) };
+}
+
+/**
+ * What the agent can open in the module: its entry file, the references it
+ * reads, and the other public files it uses (assets, templates, any other
+ * folder), all as absolute paths. Scripts, tests, evals, spec, caches and
+ * dot-entries are left out; a symbolic link is an error, never followed.
+ */
+export async function mapModule(module: ModuleLocation): Promise<ModuleMap> {
+  const references: FileFacts[] = [];
+  const materials: ModuleMap["materials"] = [];
+  const walk = async (dir: string, top: string | null): Promise<void> => {
+    const items = await readdir(dir, { withFileTypes: true });
+    for (const item of items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const path = join(dir, item.name);
+      if (item.name.startsWith(".") || UNLISTED_ANYWHERE.has(item.name)) continue;
+      if (top === null && (UNLISTED_TOP.has(item.name) || (ENTRY_FILES as readonly string[]).includes(item.name))) continue;
+      if (item.isSymbolicLink()) {
+        throw new ModuleError("symlink", `Module "${module.name}" contains a symbolic link, which Duet does not follow: ${path}`);
+      }
+      if (item.isDirectory()) {
+        await walk(path, top ?? item.name);
+        continue;
+      }
+      if (!item.isFile()) {
+        throw new ModuleError("not_file", `Module "${module.name}" contains something that is neither a file nor a folder: ${path}`);
+      }
+      if (top === REFERENCES_DIR) references.push(await facts(path));
+      else materials.push({ path, bytes: (await lstat(path)).size });
+    }
+  };
+  const entryFacts = await facts(join(module.folder, module.entry));
+  await walk(module.folder, null);
+  return { entry: entryFacts, references, materials };
 }
 
 async function head(path: string): Promise<string> {
@@ -328,17 +469,27 @@ export interface RunPlan {
 export async function planRun(module: ModuleLocation, requested: string, args: readonly string[]): Promise<RunPlan> {
   const script = requested.normalize("NFC");
   if (!isScriptName(script)) {
-    throw new ModuleError("bad_script", `"${script}" is not a script name. Pass a file name from the module's scripts folder, without folders.`);
+    throw new ModuleError("bad_script", `Invalid script name ${JSON.stringify(script)}. See bb duet load-module ${module.name} for the script names.`);
   }
   const dir = join(module.folder, SCRIPTS_DIR);
-  await entry(dir, "directory", `The scripts folder of module "${module.name}"`);
+  try {
+    await entry(dir, "directory", `The scripts folder of module "${module.name}"`);
+  } catch (error) {
+    if (error instanceof ModuleError && error.code === "missing") {
+      throw new ModuleError("unknown_script", `Module "${module.name}" has no scripts. Check the module name.`);
+    }
+    throw error;
+  }
   const path = join(dir, script);
-  const stats = await lstat(path).catch(() => null);
+  const stats = await lstat(path).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
   if (stats === null) {
     const known = (await listCommands(module)).map((command) => command.script);
     throw new ModuleError(
       "unknown_script",
-      `Module "${module.name}" has no script "${script}".` + (known.length > 0 ? ` Commands: ${known.join(", ")}.` : ""),
+      `Module "${module.name}" has no script "${script}".` + (known.length > 0 ? ` Commands: ${known.join(", ")}.` : " This module has no runnable commands."),
     );
   }
   if (stats.isSymbolicLink()) {
