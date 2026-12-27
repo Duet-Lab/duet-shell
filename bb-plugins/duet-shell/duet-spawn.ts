@@ -10,6 +10,7 @@ import {
   type IntentTab,
 } from "./tabs.ts";
 import { loadThreadSection } from "./thread-section.ts";
+import type { moduleCliCommands } from "./module-tools.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
@@ -151,12 +152,14 @@ export function createDuetCli(
   sdk: Sdk,
   refresh: () => Promise<LaunchContext>,
   catalog = modelCatalog(sdk),
+  moduleCommands?: ReturnType<typeof moduleCliCommands>,
 ) {
   const cli = defineCli({
     usageErrorExitCode: 2,
     name: "duet",
-    summary: "Start BB threads in Duet Workspace Tabs.",
+    summary: "Start BB threads in Duet Workspace Tabs and use this thread's Duet modules.",
     commands: {
+      ...moduleCommands,
       models: cliCommand({
         summary: "List personal model names and supported effort levels for bb duet spawn.",
         options: { json: flag("Include provider and exact model IDs in JSON.") },

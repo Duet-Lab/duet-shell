@@ -2,6 +2,8 @@ import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-tar
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, spawnThread } from "./duet-spawn";
+import { moduleHostContract } from "./module-contract";
+import { moduleCliCommands, registerModuleTool } from "./module-tools";
 import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
@@ -14,7 +16,7 @@ import {
   type BbPluginApi,
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
-import { callDuet } from "./duet-api";
+import { callDuet, locatePaths, type PathResult } from "./duet-api";
 import { probeDuetAvailability } from "./duet-connection";
 import { modelCatalog } from "./model-catalog";
 import { firstMessage, MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
@@ -375,15 +377,11 @@ export default async function plugin(bb: BbPluginApi) {
   const explained = <T>(work: Promise<T>): Promise<T> =>
     work.catch((error: unknown) => refuse(error instanceof Error ? error.message : String(error)));
 
-  type Located = { address: string; path: string; root: string; exists: boolean; canonical: string };
-  type Refused = { address: string; error: string; code: string };
-  /** Ask Duet where alpha paths lead. It owns what an address means, and names the one address of each file. */
-  const locate = async (addresses: readonly string[]): Promise<(Located | Refused)[]> => addresses.length === 0 ? []
-    : (await explained(callDuet<{ paths: (Located | Refused)[] }>(
-      backendUrl(), "/paths/resolve", { body: { addresses }, timeoutMs: 15_000 }))).paths;
+  const locate = async (addresses: readonly string[]) => addresses.length
+    ? explained(locatePaths(backendUrl(), addresses)) : [];
   const gone = (address: string): never => refuse(`${address} is no longer there.`, "not_found");
   /** A file or a folder that is there, inside the folder its address starts from. */
-  const entryAt = async (found: Located | Refused | undefined) => {
+  const entryAt = async (found: PathResult | undefined) => {
     if (!found || "error" in found) return refuse(found?.error ?? "The address doesn't resolve.", "not_found");
     const { absolutePath, info } = await resolveProjectEntry(found.root, relative(found.root, found.path))
       .catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? gone(found.address) : Promise.reject(error));
@@ -456,13 +454,17 @@ export default async function plugin(bb: BbPluginApi) {
     return thread.id;
   }
 
+  // Duet modules are read and run by the host entry on the calling thread's machine.
+  const moduleHost = bb.hosts.experimental_client({ contract: moduleHostContract });
+  registerModuleTool(bb, moduleHost);
+
   bb.cli.register(
     createDuetCli(bb.sdk, async () => {
       const { intents, duetStatus } = await state.refresh();
       if (duetStatus.state !== "ready")
         throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
       return { intents, prepareAgent };
-    }, catalog),
+    }, catalog, moduleCliCommands(bb.sdk, moduleHost)),
   );
 
   bb.events.on("thread.created", ({ thread }) => {
