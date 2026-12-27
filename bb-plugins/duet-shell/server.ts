@@ -89,7 +89,7 @@ export type AddressResult =
 export interface FocusFolder {
   address: string;
   path: string;
-  kind: "ticket" | "worktree" | "project" | "workspace" | "product" | "reference";
+  kind: "ticket" | "worktree" | "project" | "workspace" | "product" | "reference" | "duet-data" | "user-data";
   exists: boolean;
 }
 

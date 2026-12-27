@@ -399,7 +399,13 @@ const GROUPS: readonly { title: string; kinds: readonly FocusFolder["kind"][]; i
   { title: "Projects", kinds: ["project", "workspace"], icon: "Folder" },
   { title: "Repositories", kinds: ["product"], icon: "GitBranch" },
   { title: "Reference repositories", kinds: ["reference"], icon: "FolderGit", folded: true },
+  // The machine's own places, beside the ticket's: Duet's data folder and the person's home folder.
+  { title: "My Computer", kinds: ["duet-data", "user-data"], icon: "Laptop" },
 ];
+
+const ICON_BY_KIND: Partial<Record<FocusFolder["kind"], string>> = {
+  ticket: "Target", worktree: "Fork", "user-data": "UserRound",
+};
 
 type FocusAnswer = { folders: FocusFolder[]; errors: string[] };
 
@@ -408,7 +414,7 @@ type FocusAnswer = { folders: FocusFolder[]; errors: string[] };
 const maps = new Map<string, { answer: FocusAnswer | null; filter: string; unfolded: ReadonlySet<string> }>();
 
 /**
- * The map of everything the tab works with: its ticket, workspaces, and repositories.
+ * The map of everything the tab works with: its ticket, workspaces, repositories, and this computer's own folders.
  * It is the left column of the explorer: a click shows that folder on the right.
  */
 export function FolderMap({ intentId, current: shownAddress }: { intentId: string; current: string }) {
@@ -477,7 +483,7 @@ export function FolderMap({ intentId, current: shownAddress }: { intentId: strin
                   {shown.map((folder) => (
                     <Row
                       key={folder.address}
-                      icon={folder.kind === "ticket" ? "Target" : folder.kind === "worktree" ? "Fork" : group.icon}
+                      icon={ICON_BY_KIND[folder.kind] ?? group.icon}
                       name={folder.address}
                       note={folder.exists ? (folder.kind === "worktree" ? "worktree" : undefined) : "not on this machine"}
                       dimmed={!folder.exists}
