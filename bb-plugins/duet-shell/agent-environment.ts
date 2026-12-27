@@ -43,8 +43,11 @@ export function agentEnvironments(
     return { projectId, environmentId: row.id, directory: path };
   }
   return async (tab: string, agent: Agent, expectedProjectId?: string) => {
-    const { projectId, hostId } = await projectFor(agent, expectedProjectId);
+    if (expectedProjectId !== undefined) {
+      await projectFor(agent, expectedProjectId);
+    }
     const path = await realpath(await deploy(agent, tab));
+    const { projectId, hostId } = await projectFor(agent, expectedProjectId);
     const key = JSON.stringify([path, projectId, hostId]);
     const existing = pending.get(key);
     if (existing) return existing;

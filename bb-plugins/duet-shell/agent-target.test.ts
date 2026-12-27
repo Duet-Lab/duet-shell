@@ -1,12 +1,12 @@
 import { deepStrictEqual, equal, rejects } from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, realpath, rm, writeFile, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, symlink } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { agentProjects, checkAgent, deployAgent } from "./agent-target.ts";
+import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-target.ts";
 type Sdk = BbPluginApi["sdk"];
 type Project = { name: string; id: string; sources: { path: string; hostId: string }[] };
 
@@ -69,33 +69,50 @@ test("name, folder, duplicate or machine conflicts fail before creating anything
   }
 });
 
-test("a legacy prompt or an imported agent is not a target", async (t) => {
+test("listAgents filters hidden and retired agents and passes ticket scope while agentByName resolves any non-retired agent", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "duet-target-"));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  const folder = join(tmp, "Editor");
-  await mkdir(folder);
-  const agent = { name: "Editor", workspace: "@Editor", sysprompt: "@Editor/prompt.md" };
-  const manifest = (data: unknown) => writeFile(join(folder, "context.json"), JSON.stringify(data));
-  await manifest({ workspace_type: "agent", agent });
-  await symlink(folder, join(tmp, "alias"));
-  equal((await checkAgent("Editor", join(tmp, "alias"))).path, await realpath(folder));
-  for (const m of [
-    { agent },
-    { workspace_type: "ordinary", agent },
-    { workspace_type: "agent", agent, system_prompt: "@Something/doc.md" },
-    { workspace_type: "agent", agent, skills: [] },
-    { workspace_type: "agent", agent: { ...agent, workspace: "@Other" } },
-    { workspace_type: "agent", agent: { ...agent, name: "Other" } },
-    {},
-  ]) {
-    await manifest(m);
-    await rejects(checkAgent("Editor", folder), /context.json/);
-  }
+  const realDir = join(tmp, "agents", "Editor");
+  await mkdir(realDir, { recursive: true });
+  const aliasDir = join(tmp, "alias-editor");
+  await symlink(realDir, aliasDir);
+  const undeployedDir = join(tmp, "agents", "HiddenProbe");
+
+  const urls: string[] = [];
+  const server = createServer((request, response) => {
+    urls.push(request.url ?? "");
+    const parsed = new URL(request.url ?? "/", "http://127.0.0.1");
+    const ticket = parsed.searchParams.get("ticket");
+    const rows = [
+      { name: "Genesis", icon: "🌱", path: join(tmp, "agents", "Genesis"), visible: true, retired: false },
+      { name: "Editor", icon: "✍️", path: aliasDir, visible: ticket !== "MC001", retired: false },
+      { name: "HiddenProbe", icon: "🧪", path: undeployedDir, visible: false, retired: false },
+      { name: "OldAgent", icon: "🕰️", path: join(tmp, "agents", "OldAgent"), visible: true, retired: true },
+    ];
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ agents: rows }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  deepStrictEqual(await listAgents(url), [
+    { name: "Editor", icon: "✍️" },
+    { name: "Genesis", icon: "🌱" },
+  ]);
+  deepStrictEqual(await listAgents(url, "MC001"), [
+    { name: "Genesis", icon: "🌱" },
+  ]);
+  equal((await agentByName(url, "Editor")).path, await realpath(realDir));
+  // Hidden probe or out-of-scope domain agent is still addressable explicitly by CLI/name.
+  equal((await agentByName(url, "HiddenProbe")).name, "HiddenProbe");
+  await rejects(agentByName(url, "OldAgent"), /retired/);
+  await rejects(agentByName(url, "Unknown"), /Expected one registered Duet agent/);
+  deepStrictEqual(urls, ["/agents", "/agents?ticket=MC001", "/agents", "/agents", "/agents", "/agents"]);
 });
 
 test("a deploy names the agent and the ticket, says where the agent's folder is, and passes a refusal on", async (t) => {
   const seen: unknown[] = [];
-  let reply: [number, unknown] = [200, { status: "ok", path: "/data/ABC/ABCX01/Editor" }];
+  let reply: [number, unknown] = [200, { status: "ok", path: "/data/workspaces/bb/ABC/ABCX01/Editor" }];
   const server = createServer((request, response) => {
     let body = "";
     request.on("data", chunk => { body += chunk; }).on("end", () => {
@@ -107,12 +124,12 @@ test("a deploy names the agent and the ticket, says where the agent's folder is,
   t.after(() => server.close());
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const run = () => deployAgent(url, { name: "Editor", path: "/agents/Editor" }, "ABCX01");
-  equal(await run(), "/data/ABC/ABCX01/Editor");
-  deepStrictEqual(seen, [["POST", "/deploy-instructions", { workspace_path: "@Editor", ticket: "ABCX01" }]]);
-  reply = [422, { error: "Error: @Editor/prompt.md: invalid Mustache template", code: "AGENT_BUILD_ERROR" }];
-  await rejects(run(), /: @Editor does not deploy\. @Editor\/prompt\.md: invalid Mustache template$/);
-  reply = [200, { status: "unknown", reason: "not_a_workspace_folder" }];
-  await rejects(run(), /not_a_workspace_folder/);
+  equal(await run(), "/data/workspaces/bb/ABC/ABCX01/Editor");
+  deepStrictEqual(seen, [["POST", "/deploy-instructions", { agent: "Editor", ticket: "ABCX01" }]]);
+  reply = [422, { error: "Error: @Lab/instructions/ed/agents/Editor.md: invalid Mustache template", code: "AGENT_BUILD_ERROR" }];
+  await rejects(run(), /: Editor does not deploy\. @Lab\/instructions\/ed\/agents\/Editor\.md: invalid Mustache template$/);
+  reply = [200, { status: "unknown", reason: "unknown_agent" }];
+  await rejects(run(), /unknown_agent/);
   reply = [200, { status: "ok" }];
   await rejects(run(), /didn't say where/);
 });

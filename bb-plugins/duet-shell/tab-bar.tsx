@@ -229,7 +229,7 @@ export function ActiveRow({ tabs, selected, actions, badge, mood }: {
 }
 
 export const PlusButton = ({ add }: { add: () => void }) => (
-  <button type="button" className="dit-plus" aria-label="New intent" title="New intent" onClick={add}>
+  <button type="button" className="dit-plus" aria-label="New workspace" title="New workspace" onClick={add}>
     <Icon name="Plus" aria-hidden="true" />
   </button>
 );

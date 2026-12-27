@@ -132,11 +132,11 @@ export function NavigatorTree({ subPath }: PluginNavPanelProps) {
   };
 
   return (
-    <nav aria-label="Businesses" className="space-y-2 pt-1" data-duet-navigator-tree="">
-      <SearchField label="Find a business or a desk" value={query} change={(value) => updateNavigatorTab(tab, () => ({ query: value }))} />
+    <nav aria-label="Projects" className="space-y-2 pt-1" data-duet-navigator-tree="">
+      <SearchField label="Find a project or a desk" value={query} change={(value) => updateNavigatorTab(tab, () => ({ query: value }))} />
       {error ? <Problem message={error} retry={load} /> : null}
       {workspaces === null ? (error ? null : <p className="px-2 text-sm text-muted-foreground">Loading…</p>) :
-        shown.length ? <ul role="tree" aria-label="Businesses">{shown.map((node) => row(node, 0))}</ul> :
+        shown.length ? <ul role="tree" aria-label="Projects">{shown.map((node) => row(node, 0))}</ul> :
           <p className="px-2 text-sm text-muted-foreground">Nothing found.</p>}
     </nav>
   );
@@ -151,7 +151,7 @@ export function NavigatorPanel({ subPath }: PluginNavPanelProps) {
   if (!selected) {
     return (
       <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
-        <p>Choose a business or a desk to see its tickets.<br />Nothing is created until you open something.</p>
+        <p>Choose a project or a desk to see its tickets.<br />Nothing is created until you open something.</p>
       </div>
     );
   }
@@ -230,7 +230,7 @@ function Board({ tab, workspace, node, workspaces }: {
           {board?.actions.includes("home") ? (
             <button type="button" disabled={opening !== null} onClick={() => void open("home", { workspace, home: true })}
               className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground disabled:opacity-50">
-              {opening === "home" ? "Opening…" : desk ? "Open desk" : "Open business"}
+              {opening === "home" ? "Opening…" : desk ? "Open desk" : "Open project"}
             </button>
           ) : null}
         </header>
@@ -346,7 +346,7 @@ function Shelf({ title, hint, tickets, shelf, query, opening, open }: {
               onClick={() => void open(ticket.number, { existing: ticket.number })}
               className="flex min-h-9 w-full items-center gap-3 rounded-md px-2 py-1 text-left text-sm hover:bg-muted disabled:opacity-60">
               <span className="shrink-0 font-mono text-xs text-muted-foreground">{ticket.number}</span>
-              <span className={`min-w-0 truncate ${ticket.ticket_type === "project" ? "" : "font-semibold"}`}>{ticket.icon} {spaced(ticket.name)}</span>
+              <span className={`min-w-0 truncate ${ticket.ticket_type === "task" || ticket.ticket_type === "project" ? "" : "font-semibold"}`}>{ticket.icon} {spaced(ticket.name)}</span>
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{ticket.description}</span>
               {ticket.error ? <span role="img" aria-label={ticket.error} className="text-amber-500">⚠</span> : null}
               {opening === ticket.number ? <span role="status" className="text-xs text-muted-foreground">Opening…</span> : null}

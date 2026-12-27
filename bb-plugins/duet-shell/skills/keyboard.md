@@ -1,6 +1,6 @@
-# Intent Tab shortcuts
+# Workspace Tab shortcuts
 
-In BB's keyboard settings, **Select Intent Tab 1** through **Select Intent Tab 9**
+In BB's keyboard settings, **Select Workspace Tab 1** through **Select Workspace Tab 9**
 select by position from the left. They use the same action as clicking a tab.
 Missing or hidden tabs are unavailable. The plugin reads bindings from BB for
 its shortcut hints; it doesn't change the user's shortcuts on startup.
@@ -35,7 +35,7 @@ is disabled. To restore a default, use
 
 ## New thread
 
-**New thread in this Intent Tab** opens the launch page of the tab on screen.
+**New thread in this Workspace Tab** opens the launch page of the tab on screen.
 BB's own New thread command has the same default, Command+N on macOS and
 Control+N elsewhere, so the shortcut has to be handed over once:
 

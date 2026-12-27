@@ -5,6 +5,7 @@ import type { rpcContract } from "./server";
 
 type Props = {
   container: RefObject<HTMLDivElement | null>;
+  tab?: string;
   name: string;
   choose: (name: string) => void;
   pending: boolean;
@@ -13,19 +14,20 @@ type Props = {
 
 export const MANUAL = ":manual";
 
-export function AgentPicker({ container, name, choose, pending, error }: Props) {
+export function AgentPicker({ container, tab, name, choose, pending, error }: Props) {
   const rpc = useRpc<typeof rpcContract>();
   const [agents, setAgents] = useState<{ name: string; icon: string }[]>([]);
   const [loadError, setLoadError] = useState("");
   const [footer, setFooter] = useState<HTMLElement | null>(null);
   useEffect(() => {
     let live = true;
-    rpc.call("listAgents").then(
+    setLoadError("");
+    rpc.call("listAgents", tab ? { tab } : null).then(
       list => { if (live) setAgents(list); },
       () => { if (live) setLoadError("Cannot load Duet agents."); },
     );
     return () => { live = false; };
-  }, [rpc]);
+  }, [rpc, tab]);
 
   // BB 0.51 exposes picker values but no footer slot. Keep the permission
   // controls intact and fall back to a separate row if the layout changes.

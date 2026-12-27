@@ -93,7 +93,7 @@ test("the tab of a ticket takes the place of the New intent it was chosen in", a
   const newTab = (id: string) => ({ ...duetTab(id), ticket: null, new: id, name: null, icon: null, sectionId: null });
   server.tabs = [newTab("new-1"), duetTab("A"), newTab("new-2"), duetTab("C", { place: "basket" })];
   await state.refresh();
-  deepStrictEqual(state.snapshot.intents.map(({ name, isNew }) => [name, isNew]).slice(0, 2), [["New intent", true], ["A", undefined]]);
+  deepStrictEqual(state.snapshot.intents.map(({ name, isNew }) => [name, isNew]).slice(0, 2), [["New workspace", true], ["A", undefined]]);
   await state.known(duetTab("C"), "new-1");
   deepStrictEqual(ids(), ["C:active", "A:active", "new-2:active"]);
   await state.known(duetTab("A"), "new-2");

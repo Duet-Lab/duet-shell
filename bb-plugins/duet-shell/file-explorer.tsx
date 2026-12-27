@@ -396,7 +396,7 @@ export function FolderTree({ intentId, root, reveal }: { intentId: string; root:
 
 const GROUPS: readonly { title: string; kinds: readonly FocusFolder["kind"][]; icon: string; folded?: true }[] = [
   { title: "Ticket", kinds: ["ticket", "worktree"], icon: "Target" },
-  { title: "Workspaces", kinds: ["workspace"], icon: "Folder" },
+  { title: "Projects", kinds: ["project", "workspace"], icon: "Folder" },
   { title: "Repositories", kinds: ["product"], icon: "GitBranch" },
   { title: "Reference repositories", kinds: ["reference"], icon: "FolderGit", folded: true },
 ];

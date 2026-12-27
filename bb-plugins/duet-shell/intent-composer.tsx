@@ -35,7 +35,7 @@ export function IntentComposer() {
   const intent = useActiveIntent();
   const kept = useSyncExternalStore(subscribe, () => unsent);
   if (!intent) {
-    return <p role="status" style={{ padding: 24 }}>Select a focus tab first.</p>;
+    return <p role="status" style={{ padding: 24 }}>Select a workspace tab first.</p>;
   }
   const tab = intent.id;
   const draftKey = `duet-shell:new-thread:${tab}`;
@@ -157,7 +157,7 @@ function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; promp
           }
         }}
       />
-      <AgentPicker container={container} name={choice.name} choose={choose}
+      <AgentPicker container={container} tab={tab} name={choice.name} choose={choose}
         pending={!!choice.name && choice.name !== MANUAL && !target && !error} error={error} />
     </div>
   );

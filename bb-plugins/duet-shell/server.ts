@@ -1,4 +1,4 @@
-import { agentProjects, agentWorkspace, deployAgent, listAgents } from "./agent-target";
+import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-target";
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, spawnThread } from "./duet-spawn";
@@ -89,7 +89,7 @@ export type AddressResult =
 export interface FocusFolder {
   address: string;
   path: string;
-  kind: "ticket" | "worktree" | "workspace" | "product" | "reference";
+  kind: "ticket" | "worktree" | "project" | "workspace" | "product" | "reference";
   exists: boolean;
 }
 
@@ -136,7 +136,10 @@ const isIntentRequest = (value: unknown): value is { intentId: string } =>
 
 export const rpcContract = defineRpcContract({
   listAgents: {
-    input: schema<null>((v) => v === null, "Expected null"),
+    input: schema<{ tab?: string } | null>(
+      (v) => v === null || (isObjectRecord(v) && (v.tab === undefined || typeof v.tab === "string")),
+      "Expected optional tab or null",
+    ),
     output: schema<{ name: string; icon: string }[]>(
       (v) =>
         Array.isArray(v) &&
@@ -421,7 +424,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function prepareAgent(
     name: string, tab: string, providerId: string | undefined, expectedProjectId?: string,
   ): Promise<AgentTarget> {
-    const agent = await agentWorkspace(backendUrl(), name);
+    const agent = await agentByName(backendUrl(), name);
     const { directory, projectId, environmentId } = await environment(tab, agent, expectedProjectId);
     if (providerId === "codex") {
       await trust(directory, "required").catch((error: Error) => {
@@ -467,8 +470,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.rpc.register(rpcContract, {
-    async listAgents() {
-      return explained(listAgents(backendUrl()));
+    async listAgents(input) {
+      return explained(listAgents(backendUrl(), input?.tab));
     },
     async prepareAgent({ name, tab, providerId }) {
       const { intents } = await state.refresh();
@@ -607,7 +610,12 @@ export default async function plugin(bb: BbPluginApi) {
       return { threadId: await explained(launch.finally(() => managers.delete(ticket))) };
     },
     async navigatorWorkspaces() {
-      return explained(callDuet<{ workspaces: NavigatorWorkspace[] }>(backendUrl(), "/workspaces"));
+      return explained((async () => {
+        const answer = await callDuet<{ projects?: NavigatorWorkspace[]; workspaces?: NavigatorWorkspace[] }>(
+          backendUrl(), "/projects",
+        );
+        return { workspaces: answer.projects ?? answer.workspaces ?? [] };
+      })());
     },
     async navigatorBoard(request) {
       return explained(callDuet<NavigatorBoard>(backendUrl(), "/navigator/board", { body: request }));

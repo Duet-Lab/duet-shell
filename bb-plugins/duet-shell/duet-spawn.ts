@@ -26,7 +26,7 @@ function detail(error: unknown): string {
 
 // The caller's BB section (walking parentThreadId and side-chat / unsectioned
 // fork lineage via the shared derivation policy) is the single source of truth
-// for its Intent Tab.
+// for its Workspace Tab.
 async function resolveCallerTab(
   sdk: Sdk,
   intents: readonly IntentTab[],
@@ -35,16 +35,16 @@ async function resolveCallerTab(
   signal?: AbortSignal,
   loadedCaller?: CallerThread,
 ): Promise<{ tab: string; caller: CallerThread }> {
-  if (!threadId) invalid("Outside a BB thread, specify --tab and --agent.");
+  if (!threadId) invalid("Outside a BB thread, specify --tab (or --workspace) and --agent.");
   const first = loadedCaller ?? (await sdk.threads.get({ threadId, signal }));
   const sectionId = await loadThreadSection(sdk.threads, first, signal);
   const tab = ticketForSection(intents, sectionId);
   if (!tab) {
-    throw new PluginCliError("The calling thread does not belong to a Duet Intent Tab.", {
+    throw new PluginCliError("The calling thread does not belong to a Duet Workspace Tab.", {
       code: "missing_intent",
       hint: child
-        ? "Report this to the user. A child needs a parent in an Intent Tab. Do not substitute an independent thread."
-        : "Specify the intended focus ticket with --tab.",
+        ? "Report this to the user. A child needs a parent in a Workspace Tab. Do not substitute an independent thread."
+        : "Specify the intended focus ticket with --tab (or --workspace).",
     });
   }
   return { tab, caller: first };
@@ -59,7 +59,7 @@ function checkIntent<T>(lookup: () => T): T {
   try {
     return lookup();
   } catch (error) {
-    invalid(detail(error) + " Check the ticket field in your Intent Tab files.");
+    invalid(detail(error) + " Check the ticket field in your Workspace Tab files.");
   }
 }
 
@@ -155,7 +155,7 @@ export function createDuetCli(
   const cli = defineCli({
     usageErrorExitCode: 2,
     name: "duet",
-    summary: "Start BB threads in Duet Intent Tabs.",
+    summary: "Start BB threads in Duet Workspace Tabs.",
     commands: {
       models: cliCommand({
         summary: "List personal model names and supported effort levels for bb duet spawn.",
@@ -178,10 +178,10 @@ export function createDuetCli(
         },
       }),
       spawn: cliCommand({
-        summary: "Start an independent thread or delegate to a child in your Intent Tab.",
+        summary: "Start an independent thread or delegate to a child in your Workspace Tab.",
         description:
-          "Inherit the calling thread's agent and tab, not its directory. Outside a thread, " +
-          "specify both --tab and --agent. Always choose a model and effort from bb duet models. " +
+          "Inherit the calling thread's agent and workspace tab, not its directory. Outside a thread, " +
+          "specify both --tab (or --workspace) and --agent. Always choose a model and effort from bb duet models. " +
           "Example: bb duet spawn --child --agent Editor --model swift --effort high 'Review chapter two.'",
         positionals: [
           {
@@ -190,7 +190,10 @@ export function createDuetCli(
           },
         ],
         options: {
-          tab: string("Focus ticket for an independent thread, e.g. ABCX01. Incompatible with --child."),
+          tab: {
+            ...string("Focus ticket for an independent thread, e.g. ABCX01. Incompatible with --child."),
+            aliases: ["workspace"],
+          },
           agent: string("Exact Duet agent name. Omit to reuse the calling agent."),
           child: { ...flag("Report back to this thread."), aliases: ["parent-self"] },
           prompt: { ...string("First message. Piped input must be a single line."), stdin: true },
@@ -378,7 +381,7 @@ export function createDuetCli(
             !o.tab &&
             (await resolveCallerTab(sdk, latest.intents, threadId, o.child, signal)).tab !== tab
           )
-            invalid("The calling thread's Intent Tab changed. Check the destination before retrying.");
+            invalid("The calling thread's Workspace Tab changed. Check the destination before retrying.");
           signal?.throwIfAborted();
           const thread = await spawnThread(sdk, {
             ...destination,
@@ -402,7 +405,7 @@ export function createDuetCli(
             exitCode: 0,
             stdout: o.json
               ? JSON.stringify(thread)
-              : `Thread spawned: ${thread.id} (Intent Tab: ${tab})`,
+              : `Thread spawned: ${thread.id} (Workspace Tab: ${tab})`,
           };
         },
       }),

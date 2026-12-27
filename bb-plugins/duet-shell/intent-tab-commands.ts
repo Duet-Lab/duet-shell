@@ -46,7 +46,7 @@ export function watchIntentModifier(
 export function newThreadCommand<Navigate>(open: (navigate: Navigate) => void, isAvailable: () => boolean = () => true) {
   return {
     id: "new-thread",
-    title: "New thread in this Intent Tab",
+    title: "New thread in this Workspace Tab",
     defaultShortcut: { key: "n", mod: true },
     isAvailable,
     run: ({ navigate }: { navigate: Navigate }) => open(navigate),
@@ -60,7 +60,7 @@ export function intentTabCommands(
 ) {
   return intentTabCommandIds.map((id, index) => ({
     id,
-    title: `Select Intent Tab ${index + 1}`,
+    title: `Select Workspace Tab ${index + 1}`,
     // Use the key next to the space bar, not BB's platform-dependent Mod.
     defaultShortcut: platform && {
       key: String(index + 1),

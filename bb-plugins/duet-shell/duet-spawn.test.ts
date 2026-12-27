@@ -226,15 +226,18 @@ test("nested child threads, side-chats, and forks of children inherit their ance
     { threadId: "detached-fork", cwd: "/from" },
   );
   equal(fromDetached.exitCode, 1);
-  match(fromDetached.stderr!, /does not belong to a Duet Intent Tab/);
+  match(fromDetached.stderr!, /does not belong to a Duet Workspace Tab/);
 });
 
-test("switching tabs does not switch agents or carry over the caller's folder", async () => {
+test("switching tabs via --tab or --workspace does not switch agents or carry over the caller's folder", async () => {
   const { run, calls } = fixture();
   equal((await run([...selection, "--tab", "@LABX02", "Hi"])).exitCode, 0);
   deepStrictEqual(calls[0].environment, { type: "reuse", environmentId: "Writer-LABX02" });
   equal(calls[0].sectionId, "section-1");
   deepStrictEqual(calls[0].pluginMetadata, { tab: "LABX02" });
+  equal((await run([...selection, "--workspace", "LABX02", "Hi again"])).exitCode, 0);
+  deepStrictEqual(calls[1].environment, { type: "reuse", environmentId: "Writer-LABX02" });
+  equal(calls[1].sectionId, "section-1");
 });
 
 test("rejects malformed, obsolete and contradictory inputs before preparing anything", async () => {

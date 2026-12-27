@@ -7,10 +7,8 @@ export interface NavigatorWorkspace {
   icon: string | null;
   parent_id: string | null;
   description: string | null;
-  /** The workspace's own code, `inherit`, or null when it has no tickets. */
+  /** The project's own code, `inherit`, or null when it has no tickets. */
   ticket_code: string | null;
-  /** Null when the manifest can't be read; then `manifest_error` says why. */
-  workspace_type: "ordinary" | "agent" | null;
   manifest_error: string | null;
 }
 
@@ -44,9 +42,9 @@ export interface TreeNode {
 }
 
 /**
- * The tree of businesses and desks. Agents are people to talk to, not places to
- * work, so they are left out, and what lies under them moves up to the nearest
- * workspace that is shown. The order is Duet's.
+ * The tree of projects and desks. Every entry in `/projects` is a real project;
+ * an entry whose parent_id isn't in the list moves up to the nearest project shown.
+ * The order is Duet's.
  */
 export function buildTree(workspaces: readonly NavigatorWorkspace[]): TreeNode[] {
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace]));
@@ -58,8 +56,7 @@ export function buildTree(workspaces: readonly NavigatorWorkspace[]): TreeNode[]
     }
   };
   const ownCode = ({ ticket_code: code }: NavigatorWorkspace) => code && code !== "inherit" ? code : null;
-  const shown = workspaces.filter((workspace) => workspace.workspace_type !== "agent");
-  const nodes = new Map(shown.map((workspace): [string, TreeNode] => {
+  const nodes = new Map(workspaces.map((workspace): [string, TreeNode] => {
     const own = ownCode(workspace);
     let code: TreeNode["code"] = own ? { value: own, inherited: false } : null;
     if (workspace.ticket_code === "inherit") {

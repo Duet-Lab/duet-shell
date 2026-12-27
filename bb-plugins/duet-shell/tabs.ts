@@ -56,7 +56,7 @@ export function focusTicket(value: unknown): string | undefined {
   return value.replace(/^@/, "");
 }
 
-const NEW_INTENT = { name: "New intent", emoji: "🌱" };
+const NEW_INTENT = { name: "New workspace", emoji: "🌱" };
 
 export function toIntentTab(tab: DuetTab): IntentTab {
   const id = tab.ticket ?? tab.new ?? "";
