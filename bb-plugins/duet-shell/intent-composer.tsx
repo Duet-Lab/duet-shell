@@ -10,12 +10,34 @@ import {
 import { useActiveIntent } from "./active-intent";
 import { threadDestination } from "./tabs";
 import { registerIntentDraft } from "./new-thread-entry";
-import { AgentPicker, MANUAL } from "./agent-picker";
-import type { AgentTarget } from "./agent-environment";
+import { AgentShelf, MANUAL, type Offer } from "./agent-shelf";
 import type { rpcContract } from "./server";
 
 // Window-local, just like the restored page. Agent changes never key the editor.
 const chosenAgents = new Map<string, string>();
+
+// The model and the access mode belong to the person, not to the agent: the form starts
+// from the last thread sent through it on this client, whichever agent that was.
+const MODEL_KEY = "duet-shell:new-thread-model:v2";
+type ModelChoice = Pick<NewThreadRequest, "providerId" | "model" | "reasoningLevel" | "permissionMode">;
+
+function readModel(): ModelChoice | null {
+  try {
+    const value = JSON.parse(window.localStorage.getItem(MODEL_KEY) ?? "null");
+    return value && typeof value.providerId === "string" && typeof value.model === "string" &&
+      typeof value.reasoningLevel === "string" && typeof value.permissionMode === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function keepModel({ providerId, model, reasoningLevel, permissionMode }: NewThreadRequest) {
+  try {
+    window.localStorage.setItem(MODEL_KEY, JSON.stringify({ providerId, model, reasoningLevel, permissionMode }));
+  } catch {
+    // A full or blocked storage only costs the next form its seed.
+  }
+}
 
 // The first prompt of a ticket whose manager didn't start. The person sends it from here to anyone.
 let unsent: Readonly<Record<string, string>> = {};
@@ -47,39 +69,55 @@ export function IntentComposer() {
           <h2 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>{intent.name}</h2>
           <code style={{ fontSize: 12, color: "var(--muted-foreground)" }}>{tab}</code>
         </div>
-        <Draft key={`${draftKey} ${tab in kept}`} draftKey={draftKey} tab={tab} prompt={kept[tab]} />
+        <Draft key={`${draftKey} ${tab in kept}`} draftKey={draftKey} tab={tab} color={intent.color} prompt={kept[tab]} />
       </div>
     </div>
   );
 }
 
-function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; prompt?: string }) {
+function Draft({ draftKey, tab, color, prompt }: { draftKey: string; tab: string; color: string | null; prompt?: string }) {
   const sdk = useSdk();
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
   const visible = useRef(false);
-  const container = useRef<HTMLDivElement>(null);
+  // A choice restored from this window is a candidate until the list confirms it.
   const [choice, setChoice] = useState(() => ({ name: chosenAgents.get(draftKey) ?? "" }));
-  const [target, setTarget] = useState<AgentTarget>();
+  const [model] = useState(readModel);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const selection = useRef(choice);
-  function choose(name: string) {
+  function select(name: string) {
     const next = { name };
     selection.current = next;
     chosenAgents.set(draftKey, name);
     setError("");
-    setTarget(undefined);
+    setNotice("");
     setChoice(next);
   }
+  // A click only chooses. The agent is deployed when the thread is sent, and only that one.
+  function choose(name: string) {
+    if (name !== selection.current.name) select(name);
+  }
+
+  const [offer, setOffer] = useState<Offer>({ state: "loading" });
+  const [listRequest, reloadList] = useReducer((value: number) => value + 1, 0);
   useEffect(() => {
-    if (!choice.name || choice.name === MANUAL) return;
     let live = true;
-    rpc.call("prepareAgent", { name: choice.name, tab }).then(
-      result => { if (live && selection.current === choice) setTarget(result); },
-      err => { if (live && selection.current === choice) setError(String(err.message || err)); },
+    setOffer({ state: "loading" });
+    rpc.call("listAgents", { tab }).then(
+      agents => { if (live) setOffer({ state: "ready", agents }); },
+      err => { if (live) setOffer({ state: "error", message: String(err?.message || err || "Cannot load Duet agents.") }); },
     );
     return () => { live = false; };
-  }, [rpc, choice, tab]);
+  }, [rpc, tab, listRequest]);
+  const offered = (name: string) => offer.state === "ready" && offer.agents.some(a => a.name === name);
+  useEffect(() => {
+    if (offer.state !== "ready" || !choice.name || choice.name === MANUAL || offered(choice.name)) return;
+    // The project no longer offers it here: never deploy it behind the person's back.
+    const gone = choice.name;
+    select("");
+    setNotice(`${gone} was chosen before, but this ticket no longer offers it. Choose an agent.`);
+  }, [offer, choice]);
   const [focusRequest, refocus] = useReducer((value: number) => value + 1, 1);
   useLayoutEffect(() => {
     visible.current = true;
@@ -92,47 +130,57 @@ function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; promp
 
   async function submit(request: NewThreadRequest) {
     if (!choice.name) throw new Error("Choose an agent first.");
+    let launch = request;
     if (choice.name !== MANUAL) {
-      if (error) throw new Error(error);
-      if (!target || selection.current !== choice) throw new Error("Wait for the agent to be ready.");
-      if (request.projectId !== target.projectId || request.environment.type !== "reuse" ||
-        request.environment.environmentId !== target.environmentId) {
-        throw new Error("BB has not selected this agent's environment yet. Check your agent and retry.");
-      }
-      // The form may have been open for hours: deploy again right before the launch,
-      // and enforce provider-specific requirements (such as Codex trust) now that providerId is known.
-      const current = await rpc.call("prepareAgent", {
+      if (!offered(choice.name)) throw new Error("Wait for the list of agents.");
+      // Only now, and only for the agent the thread starts with: deploy it, make its BB project
+      // and environment, and require Codex trust when Codex runs it. The thread starts in the
+      // agent's environment, whatever BB's hidden pickers hold.
+      setError("");
+      const target = await rpc.call("prepareAgent", {
         name: choice.name,
         tab,
         providerId: request.providerId,
       }).catch((err: Error) => {
-        if (selection.current === choice) {
-          setTarget(undefined);
-          setError(String(err.message || err));
-        }
+        if (selection.current === choice) setError(String(err.message || err));
         throw err;
       });
-      if (current.environmentId !== target.environmentId || current.projectId !== target.projectId)
-        throw new Error("The agent's environment changed. Choose the agent again.");
+      launch = {
+        ...request,
+        projectId: target.projectId,
+        environment: { type: "reuse", environmentId: target.environmentId },
+        // BB keeps only the values marked as the person's choice and takes the rest from the
+        // project's defaults; the project is the agent's now, not the form's. What the form
+        // shows is what the person sends, so every shown value counts as chosen.
+        executionInputSources: {
+          ...request.executionInputSources,
+          providerId: "explicit",
+          model: "explicit",
+          reasoningLevel: "explicit",
+          permissionMode: "explicit",
+          ...(request.serviceTier === undefined ? {} : { serviceTier: "explicit" }),
+        },
+      };
     }
     // Recheck the displayed destination, never the server's last selected tab.
     const { intents, duetStatus } = await rpc.call("listIntents");
     if (duetStatus.state !== "ready") throw new Error(duetStatus.message);
     const destination = threadDestination(intents, tab);
     if (selection.current !== choice) throw new Error("Agent changed. Check your draft and send again.");
-    return sdk.threads.spawn({ ...request, ...destination });
+    return sdk.threads.spawn({ ...launch, ...destination });
   }
 
   return (
-    <div ref={container} data-duet-draft="">
+    <div data-duet-draft="" data-duet-manual={choice.name === MANUAL ? "" : undefined}>
+      {/* The agent decides the project and environment; BB's pickers return only with "BB controls". */}
       <style>{`
-        [data-duet-draft] [data-new-thread-footer]:has(> [data-duet-agent]) > div:first-child:not([data-duet-agent]) { display: none; }
-        [data-duet-draft] [data-duet-agent] { order: -1; }
-        [data-duet-agent] select:hover { background: var(--muted) !important; border-radius: 6px; }
+        [data-duet-draft]:not([data-duet-manual]) [data-new-thread-footer] > div:first-child { display: none; }
       `}</style>
       <NewThreadComposer
-        defaultProjectId={target?.projectId}
-        defaultEnvironment={target ? { type: "reuse", environmentId: target.environmentId } : undefined}
+        defaultProviderId={model?.providerId}
+        defaultModel={model?.model}
+        defaultReasoningLevel={model?.reasoningLevel}
+        defaultPermissionMode={model?.permissionMode}
         draftKey={draftKey}
         initialPrompt={prompt}
         layout="document"
@@ -145,6 +193,7 @@ function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; promp
             showErrorToast({ error, fallbackMessage: "Could not start the thread." });
             throw error;
           }
+          keepModel(request);
           const { [tab]: _sent, ...rest } = unsent;
           unsent = rest;
           // Navigation failure must not leave a sent draft ready for resubmission.
@@ -157,8 +206,8 @@ function Draft({ draftKey, tab, prompt }: { draftKey: string; tab: string; promp
           }
         }}
       />
-      <AgentPicker container={container} tab={tab} name={choice.name} choose={choose}
-        pending={!!choice.name && choice.name !== MANUAL && !target && !error} error={error} />
+      <AgentShelf tab={tab} color={color} offer={offer} reloadList={reloadList} name={choice.name} choose={choose}
+        notice={notice} error={error} />
     </div>
   );
 }

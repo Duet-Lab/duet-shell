@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-target.ts";
+import { agentByName, agentProjects, deployAgent, listAgents, portraitCandidates } from "./agent-target.ts";
 type Sdk = BbPluginApi["sdk"];
 type Project = { name: string; id: string; sources: { path: string; hostId: string }[] };
 
@@ -132,4 +132,37 @@ test("a deploy names the agent and the ticket, says where the agent's folder is,
   await rejects(run(), /unknown_agent/);
   reply = [200, { status: "ok" }];
   await rejects(run(), /didn't say where/);
+});
+
+test("listAgents keeps Duet's rank, puts unranked agents after it by name, and passes the source on", async (t) => {
+  const tmp = await mkdtemp(join(tmpdir(), "duet-rank-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const rows = [
+    { name: "Alpha", icon: "a", path: join(tmp, "Alpha"), visible: true, rank: null },
+    { name: "Genesis", icon: "g", path: join(tmp, "Genesis"), visible: true, rank: 1, offered_by: "Root", source: "@Root/instructions/genesis/agents/Genesis.md" },
+    { name: "ChiefEngineer", icon: "c", path: join(tmp, "ChiefEngineer"), visible: true, rank: 0 },
+    { name: "Beta", icon: "b", path: join(tmp, "Beta"), visible: true },
+  ];
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ agents: rows }));
+  });
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  deepStrictEqual(await listAgents(url, "DUE117"), [
+    { name: "ChiefEngineer", icon: "c" },
+    { name: "Genesis", icon: "g", source: "@Root/instructions/genesis/agents/Genesis.md", group: "Root" },
+    { name: "Alpha", icon: "a" },
+    { name: "Beta", icon: "b" },
+  ]);
+});
+
+test("portraitCandidates looks beside the agent's definition and nowhere else", () => {
+  deepStrictEqual(portraitCandidates("@Nexus/instructions/elon/agents/Элон.md"), [
+    "@Nexus/instructions/elon/agents/Элон.portrait.png",
+    "@Nexus/instructions/elon/agents/Элон.portrait.jpg",
+    "@Nexus/instructions/elon/agents/Элон.portrait.jpeg",
+    "@Nexus/instructions/elon/agents/Элон.portrait.webp",
+  ]);
+  deepStrictEqual(portraitCandidates("@Nexus/instructions/elon/agents/Элон.txt"), []);
 });

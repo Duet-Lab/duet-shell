@@ -13,7 +13,24 @@ type DuetAgentRow = {
   icon?: string | null;
   visible?: boolean;
   retired?: boolean;
+  /** The agent's place on the new-thread form, ascending; null when the form doesn't offer it. */
+  rank?: number | null;
+  /** The project whose `agents` offers the agent in this ticket. */
+  offered_by?: string | null;
+  /** Alpha path of the agent's definition, `@<Project>/instructions/<bundle>/agents/<Name>.md`. */
+  source?: string | null;
 };
+
+export type ListedAgent = { name: string; icon: string; source?: string; group?: string };
+
+const PORTRAIT_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp"] as const;
+
+/** Where an agent's portrait may lie: beside its definition, `<Name>.portrait.<ext>`. */
+export function portraitCandidates(source: string): string[] {
+  if (!source.endsWith(".md")) return [];
+  const stem = source.slice(0, -".md".length);
+  return PORTRAIT_EXTENSIONS.map(ext => `${stem}.portrait${ext}`);
+}
 
 function refuse(message: string): never {
   throw new PluginCliError(message, { code: "agent_unavailable" });
@@ -38,12 +55,19 @@ async function registeredAgents(backendUrl: string, tab?: string): Promise<DuetA
   return agents as DuetAgentRow[];
 }
 
-export async function listAgents(backendUrl: string, tab?: string) {
+/** The agents the new-thread form offers, in the order Duet gives them; without a rank, by name. */
+export async function listAgents(backendUrl: string, tab?: string): Promise<ListedAgent[]> {
   const rows = await registeredAgents(backendUrl, tab);
+  const place = (row: DuetAgentRow) => typeof row.rank === "number" ? row.rank : Number.POSITIVE_INFINITY;
   return rows
     .filter((row) => Boolean(row?.name) && Boolean(row?.path) && isAbsolute(row.path) && row.visible !== false && !row.retired)
-    .map((row) => ({ name: row.name, icon: typeof row.icon === "string" ? row.icon : "" }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => place(a) - place(b) || a.name.localeCompare(b.name))
+    .map((row) => ({
+      name: row.name,
+      icon: typeof row.icon === "string" ? row.icon : "",
+      ...(typeof row.source === "string" && row.source ? { source: row.source } : {}),
+      ...(typeof row.offered_by === "string" && row.offered_by ? { group: row.offered_by } : {}),
+    }));
 }
 
 export async function agentByName(backendUrl: string, name: string): Promise<Agent> {

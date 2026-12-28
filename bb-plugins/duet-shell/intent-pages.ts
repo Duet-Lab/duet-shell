@@ -13,7 +13,11 @@ export type ViewerPage =
   | { kind: "file"; intentId: string; address: string; canonical?: string }
   | { kind: "web"; intentId: string; id: string; url: string; scroll?: number; touched?: boolean };
 
-export type Page = ViewerPage | { kind: "thread"; id: string };
+/**
+ * `form`: the tab's New thread form. This window returns to it like to any page,
+ * but Duet doesn't keep it: the draft itself lives in BB, under the ticket.
+ */
+export type Page = ViewerPage | { kind: "thread"; id: string } | { kind: "form"; intentId: string };
 
 /** The site a saved web page opens in when no row of the sidebar has it. */
 export const SAVED_SITE = "page";
@@ -52,6 +56,7 @@ export function webAddress(value: string): string | null {
 /** What Duet keeps of a page, or null for one that can't be reopened elsewhere. */
 export function toSavedPage(page: Page): SavedPage | null {
   if (page.kind === "thread") return { thread: page.id };
+  if (page.kind === "form") return null;
   if (page.kind === "file") return page.address ? { file: page.address } : null;
   const address = webAddress(page.url);
   if (!address) return null;
@@ -87,6 +92,7 @@ export function createIntentPages(siteOf?: SiteOf) {
   function usable(tab: OpenableTab, page: Page | undefined, threads: readonly Thread[]): page is Page {
     if (!page) return false;
     if (page.kind === "thread") return inSection(threads, page.id, tab.sectionId);
+    if (page.kind === "form") return true;
     return page.kind === "file" || webAddress(page.url) !== null;
   }
 
@@ -112,8 +118,10 @@ export function createIntentPages(siteOf?: SiteOf) {
 
 /** The page on screen, if it belongs to the tab. A route of the previous tab doesn't. */
 export function currentPage(
-  tab: OpenableTab, threadId: string | null, viewer: ViewerPage | null, threads: readonly Thread[],
+  tab: OpenableTab, threadId: string | null, viewer: ViewerPage | null, threads: readonly Thread[], onForm = false,
 ): Page | null {
+  // The form always shows the selected tab.
+  if (onForm) return { kind: "form", intentId: tab.id };
   if (threadId) return inSection(threads, threadId, tab.sectionId) ? { kind: "thread", id: threadId } : null;
   return viewer?.intentId === tab.id ? viewer : null;
 }

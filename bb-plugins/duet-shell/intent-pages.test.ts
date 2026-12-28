@@ -171,3 +171,13 @@ test("the tab's latest visible top-level thread takes the place of an archived o
   equal(nextThread(threads, "s"), "latest");
   equal(nextThread(threads, "empty"), undefined);
 });
+
+test("the New thread form is a page this window returns to, but not one Duet keeps", () => {
+  const pages = createIntentPages();
+  const tab = { id: "SUN", sectionId: "sec", page: { thread: "t1" }, open: [] } as unknown as OpenableTab;
+  const form = currentPage(tab, null, null, [], true);
+  deepStrictEqual(form, { kind: "form", intentId: "SUN" });
+  equal(toSavedPage(form!), null);
+  pages.remember(tab, form!);
+  deepStrictEqual(pages.restore(tab, []), { page: form, from: "window" });
+});

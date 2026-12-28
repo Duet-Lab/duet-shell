@@ -1,4 +1,4 @@
-import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-target";
+import { agentByName, agentProjects, deployAgent, listAgents, portraitCandidates } from "./agent-target";
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, resolveCallerTab, spawnThread } from "./duet-spawn";
@@ -143,16 +143,27 @@ export const rpcContract = defineRpcContract({
       (v) => v === null || (isObjectRecord(v) && (v.tab === undefined || typeof v.tab === "string")),
       "Expected optional tab or null",
     ),
-    output: schema<{ name: string; icon: string }[]>(
+    output: schema<{ name: string; icon: string; group?: string }[]>(
       (v) =>
         Array.isArray(v) &&
         v.every(
           (a) =>
             isObjectRecord(a) &&
             typeof a.name === "string" &&
-            typeof a.icon === "string",
+            typeof a.icon === "string" &&
+            (a.group === undefined || typeof a.group === "string"),
         ),
       "Expected Duet agents",
+    ),
+  },
+  agentPortraits: {
+    input: schema<{ tab?: string } | null>(
+      (v) => v === null || (isObjectRecord(v) && (v.tab === undefined || typeof v.tab === "string")),
+      "Expected optional tab or null",
+    ),
+    output: schema<Record<string, string>>(
+      (v) => isObjectRecord(v) && Object.values(v).every(a => typeof a === "string"),
+      "Expected agent portraits",
     ),
   },
   prepareAgent: {
@@ -501,7 +512,26 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     async listAgents(input) {
-      return explained(listAgents(backendUrl(), input?.tab));
+      return explained((async () => {
+        const agents = await listAgents(backendUrl(), input?.tab);
+        return agents.map(({ name, icon, group }) => ({ name, icon, ...(group ? { group } : {}) }));
+      })());
+    },
+    // Asked after the list: an optional picture never holds up the choice of an agent.
+    async agentPortraits(input) {
+      return explained((async () => {
+        const url = backendUrl();
+        const agents = await listAgents(url, input?.tab);
+        const candidates = agents.flatMap(({ name, source }) =>
+          source ? portraitCandidates(source).map(address => ({ name, address })) : []);
+        const found = await locatePaths(url, candidates.map(c => c.address));
+        const portraits = new Map<string, string>();
+        found.forEach((result, i) => {
+          const { name, address } = candidates[i];
+          if (!("error" in result) && result.exists && !portraits.has(name)) portraits.set(name, address);
+        });
+        return Object.fromEntries(portraits);
+      })());
     },
     async prepareAgent({ name, tab, providerId }) {
       const { intents } = await state.refresh();

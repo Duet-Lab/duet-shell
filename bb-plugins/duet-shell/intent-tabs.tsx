@@ -164,7 +164,8 @@ function ArchivedThreadFallback({ fallBack }: { fallBack: () => void }) {
 }
 
 const routeOf = (page: Page) =>
-  page.kind === "thread" ? `thread:${page.id}` : page.kind === "file" ? `file:${page.address}` : `web:${page.id}`;
+  page.kind === "thread" ? `thread:${page.id}` : page.kind === "file" ? `file:${page.address}`
+    : page.kind === "form" ? "form" : `web:${page.id}`;
 
 /** Where a page to show comes from; `fallback` is a thread that only stands in for a page that is gone. */
 type PageSource = "window" | "ticket" | "fallback";
@@ -338,7 +339,8 @@ function IntentTabsBar() {
 
   // === The page on screen ===
 
-  const page = activeTab ? currentPage(activeTab, panel ? null : threadId, panel ? viewer : null, threads) : null;
+  const onForm = panel?.pluginId === "duet-shell" && panel.path === "new-thread";
+  const page = activeTab ? currentPage(activeTab, panel ? null : threadId, panel ? viewer : null, threads, onForm) : null;
   const live = useRef({ activeTab, page, threads, threadId, onNativePage: false });
   live.current = {
     activeTab, page, threads, threadId: panel ? null : threadId,
@@ -428,7 +430,8 @@ function IntentTabsBar() {
 
   const goTo = useCallback((tab: OpenableTab, next: Page, from: PageSource) => {
     expected.current = { route: `${tab.id} ${routeOf(next)}`, from };
-    if (next.kind === "thread") navigate.toThread(next.id);
+    if (next.kind === "form") openNewThread(navigate, tab);
+    else if (next.kind === "thread") navigate.toThread(next.id);
     else navigate.toPluginPanel(next.kind, { subPath: intentSubPath(tab.id, next.kind === "file" ? next.address : next.id) });
   }, [navigate]);
 
@@ -446,6 +449,7 @@ function IntentTabsBar() {
       intentPages.remember(tab, next);
       restoreWebPage(tab.id, next);
     }
+    if (next.kind === "form" && isOurPage("new-thread")) arrival.current = window.location.pathname;
     goTo(tab, next, restored.from);
   }, [navigate, goTo]);
 
