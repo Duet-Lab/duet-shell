@@ -69,11 +69,26 @@ export async function trustCodexDirectory(directory: string, options: CodexOptio
     child.stdin!.end();
     child.kill();
   }
-  child.on("error", (error: NodeJS.ErrnoException) => stop(
-    error.code === "ENOENT" ? "Codex CLI not found on PATH." : "Cannot start codex app-server.",
-  ));
+  child.on("error", (error: NodeJS.ErrnoException) => {
+    const reason = error.code === "ENOENT" ? "Codex CLI not found on PATH." : "Cannot start codex app-server.";
+    // On Windows a missing executable is reported only when its shell exits, after the
+    // pipes have closed and another reason may have been recorded. It is the real one.
+    if (stopped) failure = new TrustFailure(reason);
+    else stop(reason);
+  });
+  // The process has ended and has reported a failure to start, if it had one,
+  // or the deadline has passed: a process that won't end doesn't hold the caller.
+  let finish = () => {};
+  const ended = new Promise<void>(resolve => {
+    finish = resolve;
+    child.once("close", () => resolve());
+    child.once("error", () => resolve());
+  });
   child.stdin!.on("error", () => stop("Codex closed the input stream."));
-  const timer = setTimeout(() => stop("Codex did not respond within 3.5 seconds."), 3500);
+  const timer = setTimeout(() => {
+    stop("Codex did not respond within 3.5 seconds.");
+    finish();
+  }, 3500);
   let seq = 0;
   async function call(method: string, params: object) {
     if (stopped) throw failure ?? new TrustFailure("Codex stopped unexpectedly.");
@@ -81,7 +96,10 @@ export async function trustCodexDirectory(directory: string, options: CodexOptio
     child.stdin!.write(JSON.stringify({ id, method, params }) + "\n");
     for (;;) {
       const line = await replies.next();
-      if (line.done) throw failure ?? new TrustFailure(`Codex exited before answering ${method}.`);
+      if (line.done) {
+        await ended;
+        throw failure ?? new TrustFailure(`Codex exited before answering ${method}.`);
+      }
       const response = JSON.parse(line.value);
       if (response.id !== id) continue;
       // Responses can include private configuration. Do not log raw errors.

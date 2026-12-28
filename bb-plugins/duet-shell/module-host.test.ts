@@ -7,6 +7,7 @@ import test from "node:test";
 import { experimental_spawnPortableOutputProcess } from "@get-bb/plugin-sdk/host";
 import type { RunOutcome, RunRequest } from "./module-contract.ts";
 import { loadModule, moduleArguments, runScript } from "./module-host.ts";
+import { ANSWER_LIMIT_BYTES } from "./module-runner.ts";
 import { runResult } from "./module-tools.ts";
 import { duetFixture } from "./module-fixture.ts";
 import { DuetError } from "./duet-api.ts";
@@ -84,16 +85,20 @@ test("load returns the module's map from its source folder, never its text", asy
 test("a map larger than one host answer is a clear refusal", async t => {
   const f = await duetFixture();
   t.after(f.cleanup);
-  const assets = join(f.module, "assets");
-  await mkdir(assets);
-  // Long names make the map large with few files.
+  // Long names make the map large with few files. Every entry carries at least the
+  // folder's and the file's name, so the map passes the limit wherever the
+  // temporary folder is: Linux's /tmp is much shorter than macOS's.
   const long = "x".repeat(240);
-  for (let start = 0; start < 20_000; start += 500) {
-    await Promise.all(Array.from({ length: 500 }, (_, i) => writeFile(join(assets, `${long}-${start + i}.txt`), "")));
+  const assets = join(f.module, "assets", long);
+  await mkdir(assets, { recursive: true });
+  const count = Math.ceil(ANSWER_LIMIT_BYTES / (2 * long.length)) + 1;
+  for (let start = 0; start < count; start += 500) {
+    const batch = Math.min(500, count - start);
+    await Promise.all(Array.from({ length: batch }, (_, i) => writeFile(join(assets, `${long}-${start + i}.txt`), "")));
   }
   const answer = await loadModule({ environmentPath: f.environment, name: "writing:notes" }, f.duetData, f.locate);
   deepStrictEqual(answer.ok ? null : answer.code, "too_large");
-  if (!answer.ok) match(answer.message, /20001 files.*larger than one BB host answer carries/);
+  if (!answer.ok) match(answer.message, new RegExp(`${count + 1} files.*larger than one BB host answer carries`));
 });
 
 test("loading and running read the source folder and write nothing into it", { skip: !has("uv") }, async t => {

@@ -315,6 +315,27 @@ test("external launches must explicitly address the tab, agent and input machine
   deepStrictEqual(reads, [{ hostId: "source", path: "/outside/brief.md", signal: undefined }]);
 });
 
+test("input paths follow the sending machine's system, not this host's", async () => {
+  const { run, reads, uploads } = fixture();
+  const result = await run(
+    [...selection, "--prompt-file", "brief.md", "--file", "D:\\from\\spec.bin", "--file", "team\\notes.bin",
+      "--image", ".\\diagrams\\graph.png"],
+    { threadId: "parent", cwd: "C:\\work" },
+  );
+  equal(result.exitCode, 0);
+  deepStrictEqual(reads.map(read => (read as { path: string }).path),
+    ["C:\\work\\brief.md", "D:\\from\\spec.bin", "C:\\work\\team\\notes.bin", "C:\\work\\diagrams\\graph.png"]);
+  deepStrictEqual(uploads.map(upload => (upload as { filename: string }).filename), ["spec.bin", "notes.bin", "graph.png"]);
+});
+
+test("on a POSIX sender a backslash belongs to the file name", async () => {
+  const { run, reads, uploads } = fixture();
+  const result = await run([...selection, "--prompt-file", "brief.md", "--file", "odd\\name.bin"]);
+  equal(result.exitCode, 0);
+  deepStrictEqual(reads.map(read => (read as { path: string }).path), ["/from/brief.md", "/from/odd\\name.bin"]);
+  equal((uploads[0] as { filename: string }).filename, "odd\\name.bin");
+});
+
 test("legacy examples get a complete correction in one response", async () => {
   const { cli, run, prepared } = fixture();
   for (const args of [

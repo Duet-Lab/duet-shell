@@ -1,4 +1,4 @@
-import { basename, isAbsolute, resolve } from "node:path";
+import { posix, win32 } from "node:path";
 import { cliCommand, defineCli, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { AgentTarget } from "./agent-environment.ts";
 import { modelCatalog, ModelCheckError, type CatalogModel } from "./model-catalog.ts";
@@ -23,6 +23,25 @@ function invalid(message: string): never {
 
 function detail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// An input path names a file on the sending machine, which need not run the
+// same system as this one, so it follows the rules of the path, not of this host.
+function windowsPath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(path);
+}
+
+function absoluteOnSender(path: string): boolean {
+  return posix.isAbsolute(path) || windowsPath(path);
+}
+
+function onSender(cwd: string, path: string): string {
+  if (absoluteOnSender(path)) return path;
+  return windowsPath(cwd) ? win32.resolve(cwd, path) : posix.resolve(cwd, path);
+}
+
+function senderBasename(path: string): string {
+  return windowsPath(path) ? win32.basename(path) : posix.basename(path);
 }
 
 // The caller's BB section (walking parentThreadId and side-chat / unsectioned
@@ -309,11 +328,15 @@ export function createDuetCli(
             if (!hostId) invalid("The calling environment has no machine.");
             return (callerHost = hostId);
           }
-          async function read(path: string) {
-            if (!isAbsolute(path) && !ctx.cwd) invalid("Supply an absolute input path.");
+          // The input's absolute path on the sending machine.
+          function senderInput(path: string): string {
+            if (!absoluteOnSender(path) && !ctx.cwd) invalid("Supply an absolute input path.");
+            return ctx.cwd ? onSender(ctx.cwd, path) : path;
+          }
+          async function read(path: string, at = senderInput(path)) {
             return sdk.files.read({
               hostId: o["input-machine"] ?? (await callingMachine()),
-              path: isAbsolute(path) ? path : resolve(ctx.cwd!, path),
+              path: at,
               signal,
             }).catch((error: unknown) => {
               signal?.throwIfAborted();
@@ -335,8 +358,9 @@ export function createDuetCli(
           const attachments = [];
           for (const kind of ["file", "image"] as const) {
             for (const path of o[kind]) {
-              const file = await read(path);
-              attachments.push({ kind, path, file });
+              const at = senderInput(path);
+              const file = await read(path, at);
+              attachments.push({ kind, path, filename: senderBasename(at), file });
             }
           }
 
@@ -359,11 +383,11 @@ export function createDuetCli(
             });
           }
           const { projectId, environmentId } = target;
-          for (const { kind, path, file } of attachments) {
+          for (const { kind, path, filename, file } of attachments) {
             signal?.throwIfAborted();
             const uploaded = await sdk.projects.attachments.upload({
               projectId,
-              filename: basename(path),
+              filename,
               mimeType: file.mimeType,
               clientFile: Buffer.from(file.content, file.contentEncoding),
             }).catch((error: unknown) => {
