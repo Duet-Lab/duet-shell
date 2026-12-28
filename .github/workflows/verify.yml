@@ -1,0 +1,62 @@
+# Checks both plugins on macOS, Windows, and Linux, as `npm run verify` does locally:
+# types, unit tests, and `bb plugin build`.
+
+name: Verify Duet Shell
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+    branches: [main]
+
+env:
+  # The BB whose CLI builds the plugins; raise it together with the BB they run in.
+  BB_VERSION: 0.52.0
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        env:
+          # Checkout runs a bare `git init`; naming the initial branch keeps
+          # Git from printing a hint about the default branch name.
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: init.defaultBranch
+          GIT_CONFIG_VALUE_0: main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: bb-plugins/*/package-lock.json
+
+      # Module scripts run through uv and Deno; without them their tests are skipped.
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # No Python project here to key a cache on: uv only runs module scripts in the tests.
+          enable-cache: false
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+
+      # Only the CLI is needed: `bb plugin build` runs without a server or the app.
+      - name: Install the BB CLI
+        run: npm install --global --ignore-scripts bb-app@${{ env.BB_VERSION }}
+
+      - name: Install dependencies
+        run: npm run setup
+
+      - name: Typecheck, test and build
+        run: npm run verify

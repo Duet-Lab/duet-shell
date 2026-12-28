@@ -23,7 +23,7 @@
     "verify": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "0.6.216"
+    "@get-bb/plugin-sdk": "0.6.255"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
