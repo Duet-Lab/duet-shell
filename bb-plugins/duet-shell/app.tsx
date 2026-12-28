@@ -7,6 +7,7 @@ import { desktopPlatform, intentTabCommands, newThreadCommand } from "./intent-t
 import { IntentComposer } from "./intent-composer";
 import { ProjectFilesOverlay } from "./project-files";
 import { UsageGaugesOverlay } from "./usage-gauges";
+import { SearchPanel, useSearchPageTitle } from "./search-page";
 import {
   FileViewerPanel,
   WebViewerPanel,
@@ -59,6 +60,15 @@ export default definePluginApp((app) => {
     experimental_hideFromNavigation: true,
     experimental_usePageTitle: useWebPageTitle,
     component: WebViewerPanel,
+  });
+  app.slots.navPanel({
+    id: "search",
+    title: "Search",
+    icon: "Search",
+    path: "search",
+    experimental_hideFromNavigation: true,
+    experimental_usePageTitle: useSearchPageTitle,
+    component: SearchPanel,
   });
   // Always mounted; renders Project Files + Web Pages into the sidebar through a portal.
   app.slots.experimental_appOverlay({

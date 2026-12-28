@@ -47,15 +47,40 @@ export interface OpenNode {
   pinned: boolean;
   /** The ticket's own notepad, which is always open. */
   notepad: boolean;
+  /** IDs of the search pages that stand under this folder, in the order they were opened. */
+  searches: string[];
+}
+
+/** A search page placed in the tree: under a folder, or with `place` null at the top, beside the heads. */
+export interface PlacedSearch {
+  id: string;
+  place: string | null;
+}
+
+/**
+ * Where a search over these addresses stands in Project Files: under the nearest folder they
+ * share, or null at the top when they start from different heads. One folder is its own place.
+ */
+export function searchPlace(addresses: readonly string[]): string | null {
+  const all = addresses.map(addressSegments);
+  if (all.length === 0 || all.some((segments) => segments === null)) return null;
+  const lists = all as string[][];
+  const shared: string[] = [];
+  for (let at = 0; at < lists[0]!.length; at++) {
+    const name = lists[0]![at]!;
+    if (!lists.every((segments) => segments[at] === name)) break;
+    shared.push(name);
+  }
+  return shared.length > 0 ? `@${shared.join("/")}` : null;
 }
 
 /**
  * What is open, as a tree that starts at the heads of the alpha paths: nothing stands at
  * the top that isn't a head. The notepad always lies in its ticket; the rest is what is pinned.
  */
-export function openTree(notepad: string, pinned: readonly string[]): OpenNode[] {
+export function openTree(notepad: string, pinned: readonly string[], searches: readonly PlacedSearch[] = []): OpenNode[] {
   const roots: OpenNode[] = [];
-  const add = (address: string, mark: "pinned" | "notepad") => {
+  const reach = (address: string): OpenNode | undefined => {
     const segments = addressSegments(address);
     if (!segments) return;
     let level = roots;
@@ -64,15 +89,20 @@ export function openTree(notepad: string, pinned: readonly string[]): OpenNode[]
       const here = `@${segments.slice(0, at + 1).join("/")}`;
       node = level.find((row) => row.address === here);
       if (!node) {
-        node = { address: here, name, children: [], pinned: false, notepad: false };
+        node = { address: here, name, children: [], pinned: false, notepad: false, searches: [] };
         level.push(node);
       }
       level = node.children;
     });
-    if (node) node[mark] = true;
+    return node;
   };
-  add(notepad, "notepad");
-  for (const address of pinned) add(address, "pinned");
+  const notepadNode = reach(notepad);
+  if (notepadNode) notepadNode.notepad = true;
+  for (const address of pinned) {
+    const node = reach(address);
+    if (node) node.pinned = true;
+  }
+  for (const search of searches) if (search.place) reach(search.place)?.searches.push(search.id);
   return roots;
 }
 

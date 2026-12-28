@@ -11,7 +11,9 @@ export type ViewerPage =
    * the tab's folders. `canonical` is the one address of the same file, known once it is read.
    */
   | { kind: "file"; intentId: string; address: string; canonical?: string }
-  | { kind: "web"; intentId: string; id: string; url: string; scroll?: number; touched?: boolean };
+  | { kind: "web"; intentId: string; id: string; url: string; scroll?: number; touched?: boolean }
+  /** A search page of the tab, by its ID. What it looks for is among the tab's open pages. */
+  | { kind: "search"; intentId: string; id: string };
 
 /**
  * `form`: the tab's New thread form. This window returns to it like to any page,
@@ -58,6 +60,7 @@ export function toSavedPage(page: Page): SavedPage | null {
   if (page.kind === "thread") return { thread: page.id };
   if (page.kind === "form") return null;
   if (page.kind === "file") return page.address ? { file: page.address } : null;
+  if (page.kind === "search") return { search: page.id };
   const address = webAddress(page.url);
   if (!address) return null;
   const { username, password } = new URL(address);
@@ -71,6 +74,7 @@ export function fromSavedPage(
 ): Page {
   if ("thread" in saved) return { kind: "thread", id: saved.thread };
   if ("file" in saved) return { kind: "file", intentId: tab.id, address: saved.file };
+  if ("search" in saved) return { kind: "search", intentId: tab.id, id: saved.search };
   const id = siteOf(saved.url, tab.open ?? []) ?? SAVED_SITE;
   return { kind: "web", intentId: tab.id, id, url: saved.url, scroll: saved.scroll };
 }
@@ -93,6 +97,8 @@ export function createIntentPages(siteOf?: SiteOf) {
     if (!page) return false;
     if (page.kind === "thread") return inSection(threads, page.id, tab.sectionId);
     if (page.kind === "form") return true;
+    // A search that was closed, here or in another window, is no page to return to.
+    if (page.kind === "search") return tab.open.some((row) => "search" in row && row.search === page.id);
     return page.kind === "file" || webAddress(page.url) !== null;
   }
 

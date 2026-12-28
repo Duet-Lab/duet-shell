@@ -1,7 +1,7 @@
 import { deepStrictEqual, equal, match, throws } from "node:assert/strict";
 import test from "node:test";
 import { defineCli, PluginCliError } from "@get-bb/plugin-sdk";
-import { pageCliCommands, parsePage, type PageDeps } from "./page-cli.ts";
+import { pageCliCommands, parsePage, type PageDeps, type SearchRef } from "./page-cli.ts";
 import type { IntentTab, OpenPage } from "./tabs.ts";
 
 function tab(id: string, open: OpenPage[] = [], sectionId: string | null = `sec_${id}`): IntentTab {
@@ -9,7 +9,7 @@ function tab(id: string, open: OpenPage[] = [], sectionId: string | null = `sec_
 }
 
 function fixture(tabs: IntentTab[] = [tab("ABC001", [{ file: "@ABC001/Plan.md" }]), tab("XYZ002")], failOn?: string) {
-  const calls: Array<{ ticket: string; page: OpenPage; open: boolean }> = [];
+  const calls: Array<{ ticket: string; page: OpenPage | SearchRef; open: boolean }> = [];
   const files = new Map([
     ["@ABC001/Report.md", "@ABC001/Report.md"],
     ["@abc001/report.md", "@ABC001/Report.md"],
@@ -17,6 +17,7 @@ function fixture(tabs: IntentTab[] = [tab("ABC001", [{ file: "@ABC001/Plan.md" }
     ["@ABC001/Notepad.md", "@ABC001/Notepad.md"],
     ["@Lab/work/ABC001_Thing/Notepad.md", "@ABC001/Notepad.md"],
     ["@Lab/work/ABC001_Thing/INDEX.md", "@ABC001/INDEX.md"],
+    ["@ABC001/searches/s_abc123.md", "@ABC001/searches/s_abc123.md"],
   ]);
   const deps: PageDeps = {
     tabs: async () => tabs,
@@ -26,10 +27,17 @@ function fixture(tabs: IntentTab[] = [tab("ABC001", [{ file: "@ABC001/Plan.md" }
       }
       return "ABC001";
     },
-    async setOpen(ticket, page, open) {
-      if (failOn && JSON.stringify(page).includes(failOn)) throw new Error("the drive doesn't answer");
-      calls.push({ ticket, page, open });
+    async setOpen(ticket, asked, open) {
+      if (failOn && JSON.stringify(asked).includes(failOn)) throw new Error("the drive doesn't answer");
+      calls.push({ ticket, page: asked, open });
       const target = tabs.find(({ id }) => id === ticket)!;
+      // Like Duet, a search closes by its ID.
+      if ("search" in asked && !("in" in asked)) {
+        const id = asked.search;
+        target.open = target.open.filter((other) => !("search" in other && other.search === id));
+        return target.open;
+      }
+      let page = asked as OpenPage;
       // Like Duet, a file is written under its one address and closed under that and the spelling asked.
       const canonical = "file" in page ? { file: files.get(page.file) ?? page.file } : page;
       if (open) page = canonical;
@@ -38,6 +46,14 @@ function fixture(tabs: IntentTab[] = [tab("ABC001", [{ file: "@ABC001/Plan.md" }
       if (open && !target.open.some(same)) target.open = [...target.open, page];
       if (!open) target.open = target.open.filter((other) => !same(other));
       return target.open;
+    },
+    async closeSearch(ticket, id) {
+      const target = tabs.find(({ id: tabId }) => tabId === ticket)!;
+      const was = target.open.some((other) => "search" in other && other.search === id);
+      target.open = target.open.filter((other) => !("search" in other && other.search === id));
+      calls.push({ ticket, page: { search: id }, open: false });
+      const pinned = target.open.some((other) => "file" in other && other.file === `@${ticket}/searches/${id}.md`);
+      return { open: target.open, deleted: was && !pinned ? [`@${ticket}/searches/${id}.md`] : [] };
     },
     async existing(address) {
       const found = files.get(address);
@@ -111,7 +127,7 @@ test("list shows the notepad first, then what is open in its order", async () =>
   const f = fixture([tab("ABC001", [{ file: "@ABC001/Plan.md" }, { url: "https://example.com/" }])]);
   const text = await f.cli.run(["page", "list"], { threadId: "thr_a" });
   equal(text.stdout, ["Open in ABC001:", "@ABC001/Notepad.md  (always open)", "@ABC001/Plan.md", "https://example.com/",
-    "Threads, built-in web pages and other kinds of pages are not listed."].join("\n"));
+    "Threads and built-in web pages are not listed."].join("\n"));
   const json = await f.cli.run(["page", "list", "--json"], { threadId: "thr_a" });
   deepStrictEqual(JSON.parse(json.stdout!), {
     workspace: "ABC001",
@@ -176,10 +192,25 @@ test("a tab that can't be shown, or whose list is unknown, takes no pages", asyn
   deepStrictEqual(f.calls, []);
 });
 
-test("list shows only files, folders and web pages", async () => {
-  const f = fixture([tab("ABC001", [{ search: { id: "s_1", query: "x" } } as unknown as OpenPage, { url: "https://example.com/" }])]);
+test("list shows search pages after the files and web pages, and close takes a search by its ID", async () => {
+  const search = {
+    search: "s_abc123", in: ["@ABC001", "@Lab/notes"], query: "Корзина", regex: true, case: false, word: false,
+    include: ["*.md"], exclude: [],
+  };
+  const f = fixture([tab("ABC001", [search, { url: "https://example.com/" }])]);
+  const text = await f.cli.run(["page", "list"], { threadId: "thr_a" });
+  match(text.stdout ?? "", /https:\/\/example\.com\/\nsearch s_abc123 "Корзина" in @ABC001, @Lab\/notes · regex · include \*\.md · results @ABC001\/searches\/s_abc123\.md\n/);
   const json = await f.cli.run(["page", "list", "--json"], { threadId: "thr_a" });
-  deepStrictEqual(JSON.parse(json.stdout!).pages, [{ file: "@ABC001/Notepad.md" }, { url: "https://example.com/" }]);
+  deepStrictEqual(JSON.parse(json.stdout!).pages,
+    [{ file: "@ABC001/Notepad.md" }, { url: "https://example.com/" }, { ...search, results: "@ABC001/searches/s_abc123.md" }]);
+  const mixed = await f.cli.run(["page", "close", "@ABC001/searches/s_abc123.md", "s_abc123"], { threadId: "thr_a" });
+  match(mixed.stderr ?? "", /also unpins its report/);
+  deepStrictEqual(f.calls, [], "refused before any write");
+  const closed = await f.cli.run(["page", "close", "s_abc123", "https://example.com"], { threadId: "thr_a" });
+  equal(closed.stdout, "Not open in ABC001: search s_abc123 · deleted @ABC001/searches/s_abc123.md\nNot open in ABC001: https://example.com/");
+  deepStrictEqual(f.calls[0], { ticket: "ABC001", page: { search: "s_abc123" }, open: false });
+  const refused = await f.cli.run(["page", "open", "s_abc123"], { threadId: "thr_a" });
+  match(refused.stderr ?? "", /bb duet search open/);
 });
 
 test("round 02: a line break or a control character stops the command before any write", async () => {

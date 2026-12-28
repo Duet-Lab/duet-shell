@@ -165,7 +165,7 @@ function ArchivedThreadFallback({ fallBack }: { fallBack: () => void }) {
 
 const routeOf = (page: Page) =>
   page.kind === "thread" ? `thread:${page.id}` : page.kind === "file" ? `file:${page.address}`
-    : page.kind === "form" ? "form" : `web:${page.id}`;
+    : page.kind === "form" ? "form" : `${page.kind}:${page.id}`;
 
 /** Where a page to show comes from; `fallback` is a thread that only stands in for a page that is gone. */
 type PageSource = "window" | "ticket" | "fallback";

@@ -3,11 +3,27 @@
 
 export type TabPlace = "pinned" | "active" | "basket";
 
-/** The last page of a tab, as saved with its ticket. */
-export type SavedPage = { file: string } | { url: string; scroll?: number } | { thread: string };
+/** A search page as Duet keeps it: where to look and what for. Its results are never saved. */
+export interface SearchPage {
+  /** The ID of the page, given by the plugin: `s_` and lowercase letters or digits. */
+  search: string;
+  /** Alpha paths of folders or files, each searched once. */
+  in: string[];
+  query: string;
+  regex: boolean;
+  case: boolean;
+  word: boolean;
+  include: string[];
+  exclude: string[];
+}
 
-/** A page kept open in the sidebar: a document or a folder by its alpha path, or a website. */
-export type OpenPage = { file: string } | { url: string; scroll?: number };
+/** The last page of a tab, as saved with its ticket. A search is only its ID: it is defined among the open pages. */
+export type SavedPage = { file: string } | { url: string; scroll?: number } | { thread: string } | { search: string };
+
+/** A page kept open in the sidebar: a document or a folder by its alpha path, a website, or a search. */
+export type OpenPage = { file: string } | { url: string; scroll?: number } | SearchPage;
+
+export const isSearchPage = (page: OpenPage): page is SearchPage => "search" in page;
 
 /** A tab in an answer of Duet. */
 export interface DuetTab {

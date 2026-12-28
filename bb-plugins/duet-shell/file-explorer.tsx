@@ -12,6 +12,7 @@ import { showOpenPages, useActiveIntent } from "./active-intent";
 import { intentSubPath } from "./intent-pages";
 import type { AddressEntry, FocusFolder, rpcContract } from "./server";
 import type { OpenableTab } from "./tabs";
+import { createSearch } from "./search-store";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -216,20 +217,26 @@ function FilterInput({ value, onChange, placeholder, focused = true }: {
 
 const matches = (name: string, filter: string) => name.toLowerCase().includes(filter.trim().toLowerCase());
 
-function Row({ icon, name, note, dimmed, active, title, onOpen, actions }: {
+function Row({ icon, name, note, dimmed, active, picked = false, title, onOpen, onPick, actions }: {
   icon: string; name: string; note?: string; dimmed?: boolean; active?: boolean; title: string; onOpen: () => void; actions: ReactNode;
+  /** Whether the folder is picked for a search, and the Cmd- or Ctrl-click that changes that. */
+  picked?: boolean; onPick?: () => void;
 }) {
   return (
     <li
       aria-current={active ? "true" : undefined}
+      aria-selected={picked || undefined}
       className={`group/row flex h-8 items-center gap-1 rounded-md pr-1 transition-colors ${
-        active ? "bg-muted font-medium" : "hover:bg-muted/60"
+        picked ? PICKED_ROW : active ? "bg-muted font-medium" : "hover:bg-muted/60"
       }`}
     >
       <button
         type="button"
-        title={title}
-        onClick={onOpen}
+        title={onPick ? `${title} — Cmd/Ctrl-click to pick for a search` : title}
+        onClick={(event) => {
+          if (onPick && (event.metaKey || event.ctrlKey)) return onPick();
+          onOpen();
+        }}
         className={`flex h-full min-w-0 flex-1 items-center gap-2 rounded-md pl-2 text-left text-sm ${dimmed ? "opacity-50" : ""}`}
       >
         <Icon name={icon} className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -271,6 +278,99 @@ export function useFolderKids(intentId: string, shown: readonly string[]): Reado
   return kids;
 }
 
+// A folder picked for a search has a color of its own, so that it never looks like the folder that is merely
+// selected or shown, which stays grey.
+const PICKED_ROW = "bg-sky-500/15 font-medium text-sky-950 ring-1 ring-inset ring-sky-500/70 dark:text-sky-50";
+const PICKED_CHIP = "border-sky-500/70 bg-sky-500/15 text-sky-950 dark:text-sky-50";
+
+// Folders picked for a search with Cmd- or Ctrl-click, per tab, in this window. The pick lasts
+// across the roots of the explorer: one search may look in a ticket and in a repository.
+const picks = new Map<string, readonly string[]>();
+const pickListeners = new Set<() => void>();
+const noPicks: readonly string[] = [];
+
+function usePicks(intentId: string): readonly string[] {
+  return useSyncExternalStore((listener) => {
+    pickListeners.add(listener);
+    return () => { pickListeners.delete(listener); };
+  }, () => picks.get(intentId) ?? noPicks, () => noPicks);
+}
+
+function setPicks(intentId: string, next: readonly string[]) {
+  if (next.length) picks.set(intentId, next);
+  else picks.delete(intentId);
+  for (const listener of pickListeners) listener();
+}
+
+/** Add a folder to the pick, or take it out. A folder chosen by a plain click before joins the pick first. */
+function togglePick(intentId: string, address: string) {
+  const picked = picks.get(intentId) ?? noPicks;
+  const chosen = chosenFolders.get(intentId);
+  const base = picked.length ? picked : chosen && chosen !== address ? [chosen] : [];
+  setPicks(intentId, base.includes(address) ? base.filter((other) => other !== address) : [...base, address]);
+}
+
+// The folder chosen last by a plain click in the explorer, per tab: one folder is a search of its own.
+const chosenFolders = new Map<string, string | null>();
+
+function useChosenFolder(intentId: string): string | null {
+  return useSyncExternalStore((listener) => {
+    pickListeners.add(listener);
+    return () => { pickListeners.delete(listener); };
+  }, () => chosenFolders.get(intentId) ?? null, () => null);
+}
+
+function chooseFolder(intentId: string, address: string | null) {
+  if (chosenFolders.get(intentId) === address) return;
+  chosenFolders.set(intentId, address);
+  for (const listener of pickListeners) listener();
+}
+
+/**
+ * What a new search will look in, and the button that opens it. It spans both columns of the
+ * explorer: folders are picked among the tab's folders on the left and inside a tree on the right.
+ */
+export function SearchBar({ intentId }: { intentId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const picked = usePicks(intentId);
+  const selectedFolder = useChosenFolder(intentId);
+  const places = picked.length ? picked : selectedFolder ? [selectedFolder] : [];
+  const mac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+  const start = () => {
+    createSearch(rpc, navigate, intentId, places).then(
+      (open) => { showOpenPages(intentId, open); setPicks(intentId, []); },
+      (error: unknown) => showErrorToast({ error, fallbackMessage: "The search isn't opened." }),
+    );
+  };
+  return (
+    <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1.5 border-b border-border px-3 py-1.5 text-xs">
+      {places.length ? (
+        <button type="button" onClick={start}
+          className="inline-flex h-6 items-center gap-1.5 rounded-md bg-primary px-2 text-primary-foreground">
+          <Icon name="Search" className="size-3.5" aria-hidden="true" />
+          {picked.length > 1 ? `Search in ${picked.length} folders` : "New search"}
+        </button>
+      ) : null}
+      {picked.map((address) => (
+        <span key={address} title={address} className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 ${PICKED_CHIP}`}>
+          <Icon name="Search" className="size-3" aria-hidden="true" />
+          <span className="max-w-[220px] truncate">{address}</span>
+          <button type="button" aria-label={`Don't search ${address}`} className="text-muted-foreground hover:text-foreground"
+            onClick={() => setPicks(intentId, picked.filter((other) => other !== address))}>×</button>
+        </span>
+      ))}
+      {picked.length ? (
+        <button type="button" className="text-muted-foreground hover:text-foreground" onClick={() => setPicks(intentId, [])}>Clear</button>
+      ) : (
+        <span className="text-muted-foreground">
+          {places.length ? `in ${places[0]} · ` : ""}{mac ? "⌘" : "Ctrl"}-click folders to search several
+        </span>
+      )}
+    </div>
+  );
+}
+
 // What the person left expanded and selected under each root, in this window. Switching to
 // another root and back finds the tree as it was.
 const trees = new Map<string, { expanded: ReadonlySet<string>; selected: string | null }>();
@@ -296,6 +396,7 @@ export function FolderTree({ intentId, root, reveal }: { intentId: string; root:
     () => new Set([...(trees.get(key)?.expanded ?? []), ...wayDown(root, reveal)]));
   const [selected, setSelected] = useState<string | null>(() => reveal !== root ? reveal : trees.get(key)?.selected ?? null);
   const [filter, setFilter] = useState("");
+  const picked = usePicks(intentId);
   const showHidden = useShowHidden();
   trees.set(key, { expanded, selected });
   const kids = useFolderKids(intentId, useMemo(() => [root, ...expanded], [root, expanded]));
@@ -336,20 +437,28 @@ export function FolderTree({ intentId, root, reveal }: { intentId: string; root:
       if (!showHidden && isDotName(entry.name) && entry.address !== reveal && !reveal.startsWith(`${entry.address}/`)) return [];
       if (filtering && !matches(entry.name, filter) && !(isFolder && holds(entry.address))) return [];
       const unfoldedHere = isFolder && (expanded.has(entry.address) || (filtering && holds(entry.address)));
+      const isPicked = isFolder && picked.includes(entry.canonical);
       return [
         <li
           key={entry.address}
-          aria-selected={selected === entry.address}
+          aria-selected={selected === entry.address || isPicked}
           className={`group/row flex h-7 items-center gap-1 rounded-md pr-1 transition-colors ${
-            selected === entry.address ? "bg-muted font-medium" : "hover:bg-muted/60"
+            isPicked ? PICKED_ROW
+              : selected === entry.address ? "bg-muted font-medium" : "hover:bg-muted/60"
           }`}
         >
           <button
             type="button"
-            title={entry.canonical}
+            title={isFolder ? `${entry.canonical} — Cmd/Ctrl-click to pick for a search` : entry.canonical}
             style={{ paddingLeft: `${8 + depth * 16}px` }}
-            onClick={() => {
+            onClick={(event) => {
+              // Cmd- or Ctrl-click picks folders for a search and changes nothing else.
+              if (isFolder && (event.metaKey || event.ctrlKey)) {
+                togglePick(intentId, entry.canonical);
+                return;
+              }
               setSelected(entry.address);
+              chooseFolder(intentId, isFolder ? entry.canonical : null);
               if (isFolder) toggle(entry.address);
             }}
             onDoubleClick={() => { if (!isFolder) open(entry); }}
@@ -426,6 +535,7 @@ export function FolderMap({ intentId, current: shownAddress }: { intentId: strin
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState(kept?.filter ?? "");
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(kept?.unfolded ?? new Set());
+  const picked = usePicks(intentId);
   maps.set(intentId, { answer, filter, unfolded });
   for (const folder of answer?.folders ?? []) knownFolders.add(folder.address);
 
@@ -489,7 +599,9 @@ export function FolderMap({ intentId, current: shownAddress }: { intentId: strin
                       dimmed={!folder.exists}
                       active={shownAddress === folder.address || shownAddress.startsWith(`${folder.address}/`)}
                       title={folder.path}
-                      onOpen={() => showAddress(navigate, intentId, folder.address)}
+                      picked={picked.includes(folder.address)}
+                      onPick={folder.exists ? () => togglePick(intentId, folder.address) : undefined}
+                      onOpen={() => { chooseFolder(intentId, folder.address); showAddress(navigate, intentId, folder.address); }}
                       actions={
                         <>
                           <CopyAddressButton address={folder.address} />

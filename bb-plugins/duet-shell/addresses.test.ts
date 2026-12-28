@@ -2,7 +2,7 @@ import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
 import {
   addressName, addressSegments, addressTrail, childAddress, compareEntries, copiedAddress,
-  isDotName, isHiddenName, openTree, parentAddress, relativeAddress,
+  isDotName, isHiddenName, openTree, parentAddress, relativeAddress, searchPlace,
 } from "./addresses.ts";
 
 test("an alpha path is a head and folders, with a bare head allowed", () => {
@@ -51,4 +51,19 @@ test("what is open is a tree from the heads of its addresses, the notepad in its
     ["Duet.git", [["spec*", [["PRODUCT.md*", []]]]]],
   ]);
   deepStrictEqual([".venv", ".gitignore", "venv"].map(isDotName), [true, true, false]);
+});
+
+test("a search stands under the nearest folder its places share, or at the top", () => {
+  deepStrictEqual(searchPlace(["@DUE117/02_Design", "@DUE117/03_Explorer/spec"]), "@DUE117");
+  deepStrictEqual(searchPlace(["@DUE117/02_Design"]), "@DUE117/02_Design", "one folder is its own place");
+  deepStrictEqual(searchPlace(["@DUE117/02_Design", "@DUE117/02_Design/a"]), "@DUE117/02_Design");
+  deepStrictEqual(searchPlace(["@DUE117/02_Design", "@DuetLab/concept-car"]), null, "different heads: the top");
+  deepStrictEqual(searchPlace(["@DUE117/02_Design", "@DUE117/02_Designs"]), "@DUE117", "names, not letters");
+  deepStrictEqual(searchPlace([]), null);
+});
+
+test("a search makes the way to its place", () => {
+  const [ticket] = openTree("@DUE117/Notepad.md", [], [{ id: "s_one111", place: "@DUE117/02_Design" }, { id: "s_top111", place: null }]);
+  deepStrictEqual(ticket!.children.map((child) => [child.name, child.pinned, child.searches]),
+    [["Notepad.md", false, []], ["02_Design", false, ["s_one111"]]]);
 });

@@ -22,6 +22,7 @@ import { AlphaDocument } from "./alpha-document";
 import { useActiveIntent } from "./active-intent";
 import {
   Breadcrumb, CopyAddressButton, FolderMap, FolderTree, forgetPlace, isKnownFolder, markFolders, PinButton, rememberPlace,
+  SearchBar,
 } from "./file-explorer";
 import { webAddress, type ViewerPage } from "./intent-pages";
 import { watchScroll } from "./web-scroll";
@@ -47,7 +48,7 @@ export type ActiveMainView = ViewerPage | null;
 let currentMainView: ActiveMainView = null;
 const mainViewListeners = new Set<() => void>();
 
-function setActiveMainView(next: ActiveMainView): void {
+export function setActiveMainView(next: ActiveMainView): void {
   if (
     currentMainView?.kind === next?.kind &&
     ((currentMainView?.kind === "file" &&
@@ -60,7 +61,11 @@ function setActiveMainView(next: ActiveMainView): void {
         currentMainView.id === next.id &&
         currentMainView.intentId === next.intentId &&
         currentMainView.url === next.url &&
-        currentMainView.touched === next.touched))
+        currentMainView.touched === next.touched) ||
+      (currentMainView?.kind === "search" &&
+        next?.kind === "search" &&
+        currentMainView.id === next.id &&
+        currentMainView.intentId === next.intentId))
   ) {
     return;
   }
@@ -464,6 +469,8 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
       </div>
 
       {isFolder ? (
+        <>
+        <SearchBar intentId={documentIntentId} />
         <div className="flex min-h-0 flex-1">
           <div className="flex w-72 shrink-0 flex-col border-r border-border">
             <FolderMap intentId={documentIntentId} current={address} />
@@ -482,6 +489,7 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
             )}
           </div>
         </div>
+        </>
       ) : (
       <div
         className="min-h-0 flex-1 overflow-auto"

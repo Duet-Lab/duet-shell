@@ -7,7 +7,7 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { addressTrail, compareEntries, isDotName, openTree, type OpenNode } from "./addresses";
+import { addressTrail, compareEntries, isDotName, openTree, searchPlace, type OpenNode } from "./addresses";
 import type { OpenRow, rpcContract } from "./server";
 import { showOpenPages, useActiveIntent, useDuetReady } from "./active-intent";
 import {
@@ -17,7 +17,8 @@ import { useHostInBbMarkup } from "./sidebar-host";
 import { getDesktopBrowser, useActiveMainView } from "./workspace-viewers";
 import { keptWebPages, webSites, webTabId, type KeptWebPage } from "./web-pages";
 import { intentSubPath } from "./intent-pages";
-import type { OpenableTab, OpenPage } from "./tabs";
+import { isSearchPage, type OpenableTab, type OpenPage, type SearchPage } from "./tabs";
+import { createSearch, showSearch } from "./search-store";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -99,6 +100,23 @@ function TreeRow({ tab, address, label, icon, kind, reason, active, depth, pinna
       </button>
       <span className="flex shrink-0 items-center">
         <span className="hidden items-center group-focus-within/row:flex group-hover/row:flex">
+          {isFolder && !missing ? (
+            <button
+              type="button"
+              title="New search in this folder"
+              aria-label="New search in this folder"
+              className={ROW_ACTION}
+              onClick={(event) => {
+                event.stopPropagation();
+                createSearch(rpc, navigate, tab.id, [address]).then(
+                  (open) => showOpenPages(tab.id, open),
+                  (error: unknown) => showErrorToast({ error, fallbackMessage: "The search isn't opened." }),
+                );
+              }}
+            >
+              <Icon name="Search" className="size-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
           {isFolder ? (
             <button
               type="button"
@@ -117,6 +135,56 @@ function TreeRow({ tab, address, label, icon, kind, reason, active, depth, pinna
             <PinButton tab={tab} address={address} />
           </span>
         ) : null}
+      </span>
+    </li>
+  );
+}
+
+/** A search page in the tree: under the folder its places share, or at the top. */
+function SearchRow({ tab, page, depth, active }: { tab: OpenableTab; page: SearchPage; depth: number; active: boolean }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const [busy, setBusy] = useState(false);
+  const label = page.query || "New search";
+  // Pinning the report is how the person keeps it: then closing the search leaves it.
+  const report = `@${tab.id}/searches/${page.search}.md`.toLowerCase();
+  const reportPinned = tab.open.some((row) => "file" in row && row.file.toLowerCase() === report);
+  return (
+    <li className={`group/row flex h-7 items-center rounded-md pr-0.5 transition-colors ${
+      active ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent/60"
+    }`}>
+      <button
+        type="button"
+        title={`Search ${page.query ? `“${page.query}” ` : ""}in ${page.in.join(", ")}`}
+        style={{ paddingLeft: `${4 + depth * 14}px` }}
+        onClick={() => showSearch(navigate, tab.id, page.search)}
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-md text-left text-sm"
+      >
+        <span className="size-3.5 shrink-0" aria-hidden="true" />
+        <Icon name="Search" className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className={`min-w-0 truncate ${page.query ? "" : "italic text-muted-foreground"}`}>{label}</span>
+      </button>
+      <span className="hidden shrink-0 items-center group-focus-within/row:flex group-hover/row:flex">
+        <button
+          type="button"
+          disabled={busy}
+          title={reportPinned ? "Close this search; its pinned results stay" : "Close this search and delete its results"}
+          aria-label="Close this search"
+          className={ROW_ACTION}
+          onClick={(event) => {
+            event.stopPropagation();
+            setBusy(true);
+            rpc.call("setPageOpen", { ticket: tab.id, page: { search: page.search }, open: false }).then(
+              (answer) => {
+                showOpenPages(tab.id, answer.open);
+                if (answer.deleteError) showErrorToast({ error: new Error(answer.deleteError), fallbackMessage: answer.deleteError });
+              },
+              (error: unknown) => showErrorToast({ error, fallbackMessage: "The search isn't closed." }),
+            ).finally(() => setBusy(false));
+          }}
+        >
+          <Icon name="X" className="size-3.5" aria-hidden="true" />
+        </button>
       </span>
     </li>
   );
@@ -153,19 +221,29 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
   useRealtime(WORKSPACE_CHANGED_CHANNEL, check);
 
   const pinned = useMemo(() => tab.open.flatMap((page) => "file" in page ? [page.file] : []), [listed]);
+  const searches = useMemo(() => tab.open.filter(isSearchPage), [listed]);
+  const placed = useMemo(() => searches.map((page) => ({ id: page.search, place: searchPlace(page.in) })), [searches]);
+  const searchById = new Map(searches.map((page) => [page.search, page]));
   const notepad = notepadAddress(tab.id);
-  const tree = useMemo(() => openTree(notepad, pinned), [notepad, pinned]);
+  const tree = useMemo(() => openTree(notepad, pinned, placed), [notepad, pinned, placed]);
 
   // Something pinned just now must be in sight: the way to it opens, through pinned folders too.
+  // So must the place of a search opened just now, the place itself included.
   const seen = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
+    const marks = [...pinned, ...placed.map((search) => `search ${search.id}`)];
     const fresh = pinned.filter((address) => !seen.current.has(address));
-    seen.current = new Set(pinned);
-    const way = new Set(fresh.flatMap((address) => addressTrail(address).slice(0, -1).map((step) => step.address)));
+    const freshPlaces = placed.filter((search) => search.place && !seen.current.has(`search ${search.id}`))
+      .map((search) => search.place!);
+    seen.current = new Set(marks);
+    const way = new Set([
+      ...fresh.flatMap((address) => addressTrail(address).slice(0, -1).map((step) => step.address)),
+      ...freshPlaces.flatMap((address) => addressTrail(address).map((step) => step.address)),
+    ]);
     if (way.size === 0) return;
     setFolded((previous) => new Set([...previous].filter((address) => !way.has(address))));
     setUnfolded((previous) => new Set([...previous, ...[...way].filter((address) => pinned.includes(address))]));
-  }, [pinned]);
+  }, [pinned, placed]);
 
   const kids = useFolderKids(tab.id, useMemo(() => [...unfolded], [unfolded]));
   const flip = (change: typeof setUnfolded, address: string) => change((previous) => {
@@ -176,6 +254,11 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
 
   const shown = activeView?.kind === "file" && activeView.intentId === tab.id
     ? activeView.canonical ?? activeView.address : null;
+  const shownSearch = activeView?.kind === "search" && activeView.intentId === tab.id ? activeView.id : null;
+  const searchRows = (ids: readonly string[], depth: number): ReactNode[] => ids.flatMap((id) => {
+    const page = searchById.get(id);
+    return page ? [<SearchRow key={`search ${id}`} tab={tab} page={page} depth={depth} active={shownSearch === id} />] : [];
+  });
   const isShown = (address: string) => shown !== null && shown.toLowerCase() === address.toLowerCase();
   const kindOf = (node: OpenNode): RowKind => node.notepad ? rows.get(notepad)?.kind ?? "file"
     : node.pinned ? rows.get(node.address)?.kind ?? (node.children.length > 0 ? "directory" : "file") : "way";
@@ -226,7 +309,7 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
     const chain = [...lead, node.notepad ? "Notepad" : node.name];
     const label = chain.length > 2 ? `${chain[0]} / … / ${chain.at(-1)}` : chain.join(" / ");
     const only = node.children.length === 1 ? node.children[0] : undefined;
-    if (kind === "way" && only && (only.children.length > 0 || kindOf(only) === "directory")) {
+    if (kind === "way" && only && node.searches.length === 0 && (only.children.length > 0 || kindOf(only) === "directory")) {
       return branch(only, depth, chain);
     }
     if (kind === "way") {
@@ -236,7 +319,7 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
           key={`top ${node.address}`} tab={tab} address={node.address} label={label} icon="Folder" depth={depth}
           kind="way" active={isShown(node.address)} pinnable open={open} onToggle={() => flip(setFolded, node.address)}
         />,
-        ...(open ? ordered(node.children).flatMap((child) => branch(child, depth + 1)) : []),
+        ...(open ? [...ordered(node.children).flatMap((child) => branch(child, depth + 1)), ...searchRows(node.searches, depth + 1)] : []),
       ];
     }
     if (kind === "directory") {
@@ -247,7 +330,7 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
           kind="directory" active={isShown(node.address)} pinnable marked open={open}
           onToggle={() => flip(setUnfolded, node.address)}
         />,
-        ...(open ? [...inside(node.address, depth + 1), ...gone(node, depth + 1)] : []),
+        ...(open ? [...searchRows(node.searches, depth + 1), ...inside(node.address, depth + 1), ...gone(node, depth + 1)] : []),
       ];
     }
     return [
@@ -258,7 +341,8 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
     ];
   };
 
-  return <ul className="mt-1">{tree.flatMap((root) => branch(root, 0))}</ul>;
+  const topSearches = placed.filter((search) => search.place === null).map((search) => search.id);
+  return <ul className="mt-1">{[...tree.flatMap((root) => branch(root, 0)), ...searchRows(topSearches, 0)]}</ul>;
 }
 
 // The kept web pages each tab had in this window, to notice the ones that close.

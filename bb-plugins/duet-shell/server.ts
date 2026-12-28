@@ -3,9 +3,12 @@ import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, resolveCallerTab, spawnThread } from "./duet-spawn";
 import { pageCliCommands } from "./page-cli";
+import { searchCliCommands } from "./search-cli";
+import { randomBytes } from "node:crypto";
 import { moduleHostContract } from "./module-contract";
 import { moduleCliCommands } from "./module-tools";
 import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
+import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { extname, relative } from "node:path";
@@ -23,7 +26,13 @@ import { modelCatalog } from "./model-catalog";
 import { firstMessage, MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
 import { tabSections } from "./tab-sections";
 import { createTabSelection } from "./tab-selection";
-import { tabForTicket, threadDestination, type DuetTab, type OpenPage, type SavedPage, type TabPlace } from "./tabs";
+import {
+  tabForTicket, threadDestination, type DuetTab, type OpenPage, type SavedPage, type SearchPage, type TabPlace,
+} from "./tabs";
+import { createSearchRuns, type RunPortion } from "./search-runs";
+import type { SearchRoot, Skipped } from "./search-engine";
+import { createSearchControl, SearchError, type RunOutcome, type SearchPatch } from "./search-control";
+import { parseReport, reportAddress, ReportError, type SearchReport } from "./search-report";
 import { createTabsState, type TabsSnapshot } from "./tabs-state";
 import { threadTickets } from "./thread-ticket";
 import { resolveProjectEntry } from "./project-entry";
@@ -37,6 +46,10 @@ const OPEN_FILE_WATCH_TTL_MS = 10 * 60_000;
 const MAX_OPEN_WATCHED_FILES = 32;
 
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
+/** What Duet keeps of a search's results at most. */
+const MAX_REPORT_BYTES = 16 * 1024 * 1024;
+/** Tells windows that the results of a search changed: `{ticket, id}`. */
+export const SEARCH_RESULTS_CHANNEL = "search-results";
 const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
 const BINARY_SNIFF_BYTES = 8192;
 
@@ -117,6 +130,13 @@ function schema<T>(
         accepts(value) ? { value: value as T } : { issues: [{ message }] },
     },
   };
+}
+
+function isSearchRecord(value: unknown): value is SearchPage {
+  const texts = (list: unknown) => Array.isArray(list) && list.every((item) => typeof item === "string");
+  return isObjectRecord(value) && typeof value.search === "string" && texts(value.in) && typeof value.query === "string" &&
+    typeof value.regex === "boolean" && typeof value.case === "boolean" && typeof value.word === "boolean" &&
+    texts(value.include) && texts(value.exclude);
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -222,12 +242,60 @@ export const rpcContract = defineRpcContract({
   },
   /** Keep a page open in the sidebar of a tab, or close it. Answers once Duet has it on disk. */
   setPageOpen: {
-    input: schema<{ ticket: string; page: OpenPage; open: boolean }>(
+    // A search is opened with its whole definition and closed by its ID alone.
+    input: schema<{ ticket: string; page: OpenPage | { search: string }; open: boolean }>(
       (value) => isObjectRecord(value) && typeof value.ticket === "string" && isObjectRecord(value.page) &&
         typeof value.open === "boolean",
       "Expected a ticket, a page, and whether it is open",
     ),
-    output: schema<{ open: OpenPage[] }>((value) => isObjectRecord(value) && Array.isArray(value.open), "Expected open pages"),
+    output: schema<{ open: OpenPage[]; deleted?: string[]; deleteError?: string }>(
+      (value) => isObjectRecord(value) && Array.isArray(value.open), "Expected open pages"),
+  },
+  /** Change some fields of an open search; the rest stay as they are now. A search closed meanwhile stays closed. */
+  patchSearchPage: {
+    input: schema<{ ticket: string; id: string; patch: SearchPatch }>(
+      (value) => isObjectRecord(value) && typeof value.ticket === "string" && typeof value.id === "string" &&
+        isObjectRecord(value.patch),
+      "Expected a ticket, a search, and the fields to change",
+    ),
+    output: schema<{ page: SearchPage } | { error: string; code: string }>(
+      (value) => isObjectRecord(value) && (isObjectRecord(value.page) || typeof value.error === "string"),
+      "Expected the search or the reason it isn't changed",
+    ),
+  },
+  /** Start a run of the search as it is saved. One run at a time per search. */
+  searchStart: {
+    input: schema<{ ticket: string; id: string }>(
+      (value) => isObjectRecord(value) && typeof value.ticket === "string" && typeof value.id === "string",
+      "Expected a ticket and a search",
+    ),
+    output: schema<{ runId: string } | { error: string; code: string }>(
+      (value) => isObjectRecord(value) && (typeof value.runId === "string" || typeof value.error === "string"),
+      "Expected a run or the reason there is none",
+    ),
+  },
+  /** What a run found since `cursor`, and once it is over where its results are kept. Null for a run that is gone. */
+  searchPoll: {
+    input: schema<{ runId: string; cursor: number }>(
+      (value) => isObjectRecord(value) && typeof value.runId === "string" && typeof value.cursor === "number",
+      "Expected a run and a cursor",
+    ),
+    output: schema<(RunPortion & { saved: RunOutcome["saved"] | null }) | null>(
+      (value) => value === null || isObjectRecord(value), "Expected a portion"),
+  },
+  /** The results of the search's last run as its ticket keeps them. */
+  searchReport: {
+    input: schema<{ ticket: string; id: string }>(
+      (value) => isObjectRecord(value) && typeof value.ticket === "string" && typeof value.id === "string",
+      "Expected a ticket and a search",
+    ),
+    output: schema<{ report: SearchReport; address: string } | { missing: true } | { error: string; address: string }>(
+      (value) => isObjectRecord(value), "Expected a report",
+    ),
+  },
+  searchStop: {
+    input: schema<{ runId: string }>((value) => isObjectRecord(value) && typeof value.runId === "string", "Expected a run"),
+    output: schema<null>((value) => value === null, "Expected nothing"),
   },
   /** The notepad and the open documents of a tab as the disk has them now. */
   openRows: {
@@ -400,6 +468,29 @@ export default async function plugin(bb: BbPluginApi) {
     return { ...found, absolutePath, info };
   };
 
+  // The worker runs from its source in the plugin's folder: Node in BB strips the types itself. This
+  // module is that folder's `server.ts`, or the bundle in its `dist/`.
+  const workerFile = [new URL("./search-worker.ts", import.meta.url), new URL("../search-worker.ts", import.meta.url)]
+    .find((url) => existsSync(url)) ?? new URL("./search-worker.ts", import.meta.url);
+  const searches = createSearchRuns(workerFile);
+  // Where each run's results went, for the window that started it.
+  const outcomes = new Map<string, RunOutcome["saved"]>();
+  /** The places of a search on this machine, each inside the folder its address starts from. */
+  const resolveSearchRoots = async (addresses: readonly string[]) => {
+    const found = await locate(addresses);
+    const roots: SearchRoot[] = [];
+    const unresolved: Skipped[] = [];
+    await Promise.all(addresses.map(async (address, at) => {
+      try {
+        const entry = await entryAt(found[at]);
+        roots[at] = { address: entry.canonical, path: entry.absolutePath };
+      } catch (error) {
+        unresolved.push({ address, reason: "unresolved", folder: true, detail: error instanceof Error ? error.message : String(error) });
+      }
+    }));
+    return { roots: roots.filter(Boolean), unresolved };
+  };
+
   const notepadOf = (ticket: string) => `@${ticket}/${NOTEPAD_FILE}`;
   // Why the notepad of a ticket couldn't be made, for the row that shows it.
   const notepadTrouble = new Map<string, string>();
@@ -475,7 +566,35 @@ export default async function plugin(bb: BbPluginApi) {
       throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
     return intents;
   };
+  const control = createSearchControl({
+    freshTabs,
+    async updatePage(ticket, page) {
+      const answer = await callDuet<{ open: OpenPage[] }>(backendUrl(), "/tabs/update-page", { body: { ticket, page }, timeoutMs: 30_000 });
+      state.opened(ticket, answer.open);
+      return answer.open;
+    },
+    async folder(address) {
+      const found = await entryAt((await locate([address]))[0]);
+      if (!found.info.isDirectory()) throw new Error("It is not a folder: a search looks in folders.");
+      return found.canonical;
+    },
+    resolve: resolveSearchRoots,
+    async writeReport(ticket, id, text) {
+      const answer = await callDuet<{ address: string }>(backendUrl(), "/tabs/search-results",
+        { body: { ticket, search: id, text }, timeoutMs: 60_000 });
+      return answer.address;
+    },
+    resultsChanged: (ticket, id) => bb.realtime.publish(SEARCH_RESULTS_CHANNEL, { ticket, id }),
+    runs: searches,
+  });
   // An agent opens and closes pages the way the person's sidebar does: through Duet, which writes the ticket's file.
+  /** Close a search page; Duet deletes its report unless the report is pinned. */
+  const closeSearch = async (ticket: string, id: string) => {
+    const answer = await callDuet<{ open: OpenPage[]; deleted?: string[]; deleteError?: string }>(
+      backendUrl(), "/tabs/close-page", { body: { ticket, page: { search: id } }, timeoutMs: 30_000 });
+    state.opened(ticket, answer.open);
+    return { open: answer.open, deleted: answer.deleted ?? [], ...(answer.deleteError ? { deleteError: answer.deleteError } : {}) };
+  };
   const pageCommands = pageCliCommands({
     async tabs() {
       const intents = await freshTabs();
@@ -495,15 +614,39 @@ export default async function plugin(bb: BbPluginApi) {
       state.opened(ticket, answer.open);
       return answer.open;
     },
+    closeSearch,
     async existing(address) {
       const found = await entryAt((await locate([address]))[0]);
       if (!found.info.isDirectory() && !found.info.isFile()) throw new Error(`${address} is neither a file nor a folder.`);
       return found.canonical;
     },
   });
+  // Search pages for agents, the way the person's search page works them: through the same control.
+  const searchCommands = searchCliCommands({
+    tabs: freshTabs,
+    callerTab: async (threadId, intents, signal) =>
+      (await resolveCallerTab(bb.sdk, intents, threadId, false, signal)).tab,
+    async setOpen(ticket, page, open) {
+      const answer = await callDuet<{ open: OpenPage[] }>(
+        backendUrl(), open ? "/tabs/open-page" : "/tabs/close-page", { body: { ticket, page }, timeoutMs: 30_000 });
+      state.opened(ticket, answer.open);
+      return answer.open;
+    },
+    folder: async (address) => {
+      const found = await entryAt((await locate([address]))[0]);
+      if (!found.info.isDirectory()) throw new Error("It is not a folder: a search looks in folders.");
+      return found.canonical;
+    },
+    control,
+    stop: (runId) => searches.stop(runId),
+    newId: () => {
+      const letters = "abcdefghijklmnopqrstuvwxyz0123456789";
+      return `s_${[...randomBytes(12)].map((byte) => letters[byte % letters.length]).join("")}`;
+    },
+  });
   bb.cli.register(
     createDuetCli(bb.sdk, async () => ({ intents: await freshTabs(), prepareAgent }), catalog,
-      { ...moduleCliCommands(bb.sdk, moduleHost), ...pageCommands }),
+      { ...moduleCliCommands(bb.sdk, moduleHost), ...pageCommands, ...searchCommands }),
   );
 
   bb.events.on("thread.created", ({ thread }) => {
@@ -603,10 +746,55 @@ export default async function plugin(bb: BbPluginApi) {
         backendUrl(), "/focus/folders", { body: { ticket: intentId }, timeoutMs: 30_000 }));
     },
     async setPageOpen({ ticket, page, open }) {
-      const answer = await explained(callDuet<{ open: OpenPage[] }>(
+      const answer = await explained(callDuet<{ open: OpenPage[]; deleted?: string[]; deleteError?: string }>(
         backendUrl(), open ? "/tabs/open-page" : "/tabs/close-page", { body: { ticket, page }, timeoutMs: 30_000 }));
       state.opened(ticket, answer.open);
       return answer;
+    },
+    async patchSearchPage({ ticket, id, patch }) {
+      try {
+        return { page: await control.patch(ticket, id, patch) };
+      } catch (error) {
+        if (error instanceof SearchError) return { error: error.message, code: error.code };
+        throw error;
+      }
+    },
+    async searchStart({ ticket, id }) {
+      try {
+        const { runId, finished } = await control.start(ticket, id);
+        void finished.then((outcome) => outcomes.set(runId, outcome.saved), () => {});
+        return { runId };
+      } catch (error) {
+        if (error instanceof SearchError) return { error: error.message, code: error.code };
+        throw error;
+      }
+    },
+    async searchPoll({ runId, cursor }) {
+      const portion = searches.poll(runId, cursor);
+      return portion ? { ...portion, saved: outcomes.get(runId) ?? null } : null;
+    },
+    async searchReport({ ticket, id }) {
+      const address = reportAddress(ticket, id);
+      const [found] = await locate([address]);
+      if (!found || "error" in found) return { missing: true as const };
+      let entry;
+      try {
+        entry = await entryAt(found);
+      } catch {
+        return { missing: true as const };
+      }
+      if (!entry.info.isFile()) return { error: "The results are not a file.", address };
+      if (entry.info.size > MAX_REPORT_BYTES) return { error: "The results file is larger than 16 MB.", address };
+      try {
+        return { report: parseReport(await readFile(entry.absolutePath, "utf8")), address };
+      } catch (error) {
+        if (error instanceof ReportError) return { error: `The results file can't be read: ${error.message}`, address };
+        throw error;
+      }
+    },
+    async searchStop({ runId }) {
+      searches.stop(runId);
+      return null;
     },
     async openRows({ intentId }) {
       backendUrl();
