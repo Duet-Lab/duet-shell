@@ -17,7 +17,7 @@ let current: WindowTab = { selection: null, tab: null, isNew: false, duetReady: 
 const listeners = new Set<() => void>();
 
 const shown = ({ selection, tab, duetReady }: WindowTab) =>
-  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.name, tab.emoji, tab.open]]);
+  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.name, tab.emoji, tab.color, tab.open, tab.errors]]);
 
 export function publishWindowTab(next: WindowTab) {
   const same = shown(current) === shown(next);

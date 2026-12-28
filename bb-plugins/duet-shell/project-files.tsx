@@ -2,21 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { createPortal } from "react-dom";
 import {
   experimental_Icon as Icon,
+  experimental_showErrorToast as showErrorToast,
   useBbNavigate,
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { addressTrail, compareEntries, isDotName, openTree, type OpenNode } from "./addresses";
 import type { OpenRow, rpcContract } from "./server";
-import { useActiveIntent, useDuetReady } from "./active-intent";
+import { showOpenPages, useActiveIntent, useDuetReady } from "./active-intent";
 import {
   CopyAddressButton, notepadAddress, openExplorer, PinButton, setShowHidden, showAddress, useFolderKids, useShowHidden,
 } from "./file-explorer";
 import { useHostInBbMarkup } from "./sidebar-host";
-import { useActiveMainView } from "./workspace-viewers";
-import { WEB_SITES } from "./web-pages";
+import { getDesktopBrowser, useActiveMainView } from "./workspace-viewers";
+import { keptWebPages, webSites, webTabId, type KeptWebPage } from "./web-pages";
 import { intentSubPath } from "./intent-pages";
-import type { OpenableTab } from "./tabs";
+import type { OpenableTab, OpenPage } from "./tabs";
 
 const WORKSPACE_CHANGED_CHANNEL = "workspace-changed";
 
@@ -260,6 +261,65 @@ function ProjectFiles({ tab }: { tab: OpenableTab }) {
   return <ul className="mt-1">{tree.flatMap((root) => branch(root, 0))}</ul>;
 }
 
+// The kept web pages each tab had in this window, to notice the ones that close.
+const keptWebRows = new Map<string, ReadonlySet<string>>();
+
+/**
+ * BB keeps a page's browser alive under its ID and doesn't load a new address into it, so a page opened
+ * again at the same address would show where the person had browsed to. A closed page's browser goes
+ * once it is no longer in front of the person; while it is, they keep reading.
+ */
+function ReleaseClosedWebPages({ intentId, keptIds, confirmed, activeSiteId }: {
+  intentId: string; keptIds: readonly string[];
+  /** False when Duet couldn't say what is open: an empty list with an error is not an empty list. */
+  confirmed: boolean;
+  activeSiteId: string | null;
+}) {
+  const listed = keptIds.join("\n");
+  useEffect(() => {
+    // Destroying a browser loses what the person typed there; an unconfirmed list keeps the last known set.
+    if (!confirmed) return;
+    const now = new Set(keptIds);
+    const pending = new Set<string>();
+    for (const id of keptWebRows.get(intentId) ?? []) {
+      if (now.has(id)) continue;
+      if (id === activeSiteId) pending.add(id);
+      else getDesktopBrowser()?.detach(webTabId(intentId, id));
+    }
+    keptWebRows.set(intentId, new Set([...now, ...pending]));
+  }, [intentId, listed, confirmed, activeSiteId]);
+  return null;
+}
+
+/** Closes a web page the tab keeps open. A built-in page has no such button. */
+function CloseWebPageButton({ tab, pages }: { tab: OpenableTab; pages: readonly KeptWebPage[] }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      title="Close this web page"
+      aria-label="Close this web page"
+      className={ROW_ACTION}
+      onClick={(event) => {
+        event.stopPropagation();
+        setBusy(true);
+        // One row may stand for the same address saved under several spellings: all of them close.
+        pages.reduce<Promise<{ open: OpenPage[] } | null>>(
+          (done, page) => done.then(() => rpc.call("setPageOpen", { ticket: tab.id, page, open: false })),
+          Promise.resolve(null),
+        ).then(
+          (answer) => { if (answer) showOpenPages(tab.id, answer.open); },
+          (error: unknown) => showErrorToast({ error, fallbackMessage: "The web page isn't closed." }),
+        ).finally(() => setBusy(false));
+      }}
+    >
+      <Icon name="X" className="size-3.5" aria-hidden="true" />
+    </button>
+  );
+}
+
 function SidebarExtraSections() {
   const duetReady = useDuetReady();
   const showHidden = useShowHidden();
@@ -278,6 +338,7 @@ function SidebarExtraSections() {
 
   const activeSiteId = activeView?.kind === "web" && activeView.intentId === intent?.id
     ? activeView.id : null;
+  const sites = webSites(intent.open);
 
   return (
     <div className="min-w-0 space-y-3 pb-2">
@@ -318,24 +379,31 @@ function SidebarExtraSections() {
         <ProjectFiles key={intent.id} tab={intent} />
       </section>
 
+      <ReleaseClosedWebPages
+        intentId={intent.id} keptIds={sites.flatMap((site) => site.kept ? [site.id] : [])}
+        confirmed={!(intent.open.length === 0 && intent.errors.length > 0)} activeSiteId={activeSiteId}
+      />
       <section aria-label="Web Pages" className="min-w-0 px-2">
         <h2 className="flex h-6 items-center pl-2 text-xs font-normal text-muted-foreground">
           Web Pages
         </h2>
         <ul className="mt-1">
-          {WEB_SITES.map((site) => {
+          {sites.map((site) => {
             const isActive = activeSiteId === site.id;
             return (
-              <li key={site.id}>
+              <li
+                key={site.id}
+                className={`group/row flex h-7 items-center rounded-md pr-0.5 transition-colors ${
+                  isActive
+                    ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                    : "text-sidebar-foreground hover:bg-sidebar-accent/60"
+                }`}
+              >
                 <button
                   type="button"
                   title={site.url}
                   onClick={() => handleSelectSite(site.id)}
-                  className={`flex h-7 w-full items-center gap-2 rounded-md pl-2 pr-2 text-left text-sm transition-colors ${
-                    isActive
-                      ? "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
-                      : "text-sidebar-foreground hover:bg-sidebar-accent/60"
-                  }`}
+                  className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md pl-2 pr-2 text-left text-sm"
                 >
                   <Icon
                     name="Globe"
@@ -344,6 +412,11 @@ function SidebarExtraSections() {
                   />
                   <span className="min-w-0 flex-1 truncate">{site.label}</span>
                 </button>
+                {site.kept ? (
+                  <span className="hidden shrink-0 items-center group-focus-within/row:flex group-hover/row:flex">
+                    <CloseWebPageButton tab={intent} pages={keptWebPages(intent.open, site.url)} />
+                  </span>
+                ) : null}
               </li>
             );
           })}

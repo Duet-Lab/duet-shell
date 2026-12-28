@@ -27,6 +27,8 @@ export function createTabsState({ probe, sections, fetchImpl, changed }: {
   let snapshot: TabsSnapshot = { duetStatus: { state: "not-installed", message: availability.message }, intents: [], errors: [] };
   let digest = "";
   let refreshing: Promise<TabsSnapshot> | undefined;
+  // Why the last request for the tabs failed while the previous ones are still shown; null after an answer.
+  let stale: string | null = null;
   // An answer that was on its way while a tab moved may describe the bar before the move.
   let moves = 0;
 
@@ -51,9 +53,11 @@ export function createTabsState({ probe, sections, fetchImpl, changed }: {
           availability.backendUrl, "/tabs", { timeoutMs: TABS_TIMEOUT_MS, fetchImpl });
         const intents = await sections.check(answer.tabs.map(toIntentTab));
         if (before !== moves) continue;
+        stale = null;
         publish({ duetStatus: { state: "ready" }, intents, errors: answer.errors });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
+        stale = reason;
         // Nothing to keep on the first answer: name the reason instead of an empty bar.
         const kept = snapshot.duetStatus.state === "ready";
         publish(kept || error instanceof DuetError === false
@@ -67,6 +71,8 @@ export function createTabsState({ probe, sections, fetchImpl, changed }: {
   return {
     get availability() { return availability; },
     get snapshot() { return snapshot; },
+    /** Why the tabs shown are those of an earlier answer, or null when Duet has just answered. */
+    get stale() { return stale; },
     /** Ask Duet now. Calls made meanwhile share the answer. */
     refresh(): Promise<TabsSnapshot> {
       return (refreshing ??= load().finally(() => { refreshing = undefined; }));

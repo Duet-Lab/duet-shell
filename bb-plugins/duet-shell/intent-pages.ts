@@ -1,6 +1,6 @@
 import type { BbNavigate, PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { focusIntentDraft } from "./new-thread-entry.ts";
-import type { OpenableTab, SavedPage } from "./tabs.ts";
+import type { OpenableTab, OpenPage, SavedPage } from "./tabs.ts";
 
 type Thread = Pick<PluginSidebarThread, "id" | "sectionId" | "parentThreadId" | "isArchived" | "isHidden">;
 type DatedThread = Thread & Pick<PluginSidebarThread, "latestAttentionAt">;
@@ -15,8 +15,11 @@ export type ViewerPage =
 
 export type Page = ViewerPage | { kind: "thread"; id: string };
 
-/** The site a saved web page opens in when no bookmark in the sidebar has it. */
+/** The site a saved web page opens in when no row of the sidebar has it. */
 export const SAVED_SITE = "page";
+
+/** The row of the sidebar a web address belongs to, among the tab's open pages and the built-in ones. */
+export type SiteOf = (url: string, open: readonly OpenPage[]) => string | undefined;
 
 export function intentSubPath(intentId: string, path: string) {
   return `intent/${intentId}/${path}`;
@@ -59,11 +62,12 @@ export function toSavedPage(page: Page): SavedPage | null {
 
 /** A saved page in this tab. */
 export function fromSavedPage(
-  tab: Pick<OpenableTab, "id">, saved: SavedPage, siteOf: (url: string) => string | undefined = () => undefined,
+  tab: Pick<OpenableTab, "id"> & { open?: readonly OpenPage[] }, saved: SavedPage, siteOf: SiteOf = () => undefined,
 ): Page {
   if ("thread" in saved) return { kind: "thread", id: saved.thread };
   if ("file" in saved) return { kind: "file", intentId: tab.id, address: saved.file };
-  return { kind: "web", intentId: tab.id, id: siteOf(saved.url) ?? SAVED_SITE, url: saved.url, scroll: saved.scroll };
+  const id = siteOf(saved.url, tab.open ?? []) ?? SAVED_SITE;
+  return { kind: "web", intentId: tab.id, id, url: saved.url, scroll: saved.scroll };
 }
 
 /**
@@ -71,7 +75,7 @@ export function fromSavedPage(
  * A tab that comes back from the Basket, or a window that starts, takes the page
  * saved with the ticket: someone may have read further in another window.
  */
-export function createIntentPages(siteOf?: (url: string) => string | undefined) {
+export function createIntentPages(siteOf?: SiteOf) {
   const pages = new Map<string, { sectionId: string; page: Page }>();
 
   function get(tab: Pick<OpenableTab, "id" | "sectionId">) {

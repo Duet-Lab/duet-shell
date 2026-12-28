@@ -11,6 +11,7 @@ import {
 } from "./tabs.ts";
 import { loadThreadSection } from "./thread-section.ts";
 import type { moduleCliCommands } from "./module-tools.ts";
+import type { pageCliCommands } from "./page-cli.ts";
 
 type Sdk = BbPluginApi["sdk"];
 type Spawn = Parameters<Sdk["threads"]["spawn"]>[0];
@@ -47,7 +48,7 @@ function senderBasename(path: string): string {
 // The caller's BB section (walking parentThreadId and side-chat / unsectioned
 // fork lineage via the shared derivation policy) is the single source of truth
 // for its Workspace Tab.
-async function resolveCallerTab(
+export async function resolveCallerTab(
   sdk: Sdk,
   intents: readonly IntentTab[],
   threadId: string | undefined,
@@ -171,14 +172,14 @@ export function createDuetCli(
   sdk: Sdk,
   refresh: () => Promise<LaunchContext>,
   catalog = modelCatalog(sdk),
-  moduleCommands?: ReturnType<typeof moduleCliCommands>,
+  moreCommands?: ReturnType<typeof moduleCliCommands> & ReturnType<typeof pageCliCommands>,
 ) {
   const cli = defineCli({
     usageErrorExitCode: 2,
     name: "duet",
-    summary: "Start BB threads in Duet Workspace Tabs and use this thread's Duet modules.",
+    summary: "Start BB threads in Duet Workspace Tabs, open pages in their sidebars, and use this thread's Duet modules.",
     commands: {
-      ...moduleCommands,
+      ...moreCommands,
       models: cliCommand({
         summary: "List personal model names and supported effort levels for bb duet spawn.",
         options: { json: flag("Include provider and exact model IDs in JSON.") },

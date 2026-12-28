@@ -1,7 +1,8 @@
 import { agentByName, agentProjects, deployAgent, listAgents } from "./agent-target";
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
-import { createDuetCli, spawnThread } from "./duet-spawn";
+import { createDuetCli, resolveCallerTab, spawnThread } from "./duet-spawn";
+import { pageCliCommands } from "./page-cli";
 import { moduleHostContract } from "./module-contract";
 import { moduleCliCommands } from "./module-tools";
 import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
@@ -457,13 +458,41 @@ export default async function plugin(bb: BbPluginApi) {
   // Duet modules are read and run by the host entry on the calling thread's machine.
   const moduleHost = bb.hosts.experimental_client({ contract: moduleHostContract });
 
+  const freshTabs = async () => {
+    const { intents, duetStatus } = await state.refresh();
+    if (duetStatus.state !== "ready")
+      throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
+    return intents;
+  };
+  // An agent opens and closes pages the way the person's sidebar does: through Duet, which writes the ticket's file.
+  const pageCommands = pageCliCommands({
+    async tabs() {
+      const intents = await freshTabs();
+      // The sidebar keeps showing the last answer when Duet doesn't give one; a command must not act on it.
+      if (state.stale !== null) {
+        throw new PluginCliError(`Duet didn't confirm the workspace tabs: ${state.stale}`, {
+          code: "duet_unavailable", hint: "Try again in a moment. Report it to the user if it keeps failing.",
+        });
+      }
+      return intents;
+    },
+    callerTab: async (threadId, intents, signal) =>
+      (await resolveCallerTab(bb.sdk, intents, threadId, false, signal)).tab,
+    async setOpen(ticket, page, open) {
+      const answer = await callDuet<{ open: OpenPage[] }>(
+        backendUrl(), open ? "/tabs/open-page" : "/tabs/close-page", { body: { ticket, page }, timeoutMs: 30_000 });
+      state.opened(ticket, answer.open);
+      return answer.open;
+    },
+    async existing(address) {
+      const found = await entryAt((await locate([address]))[0]);
+      if (!found.info.isDirectory() && !found.info.isFile()) throw new Error(`${address} is neither a file nor a folder.`);
+      return found.canonical;
+    },
+  });
   bb.cli.register(
-    createDuetCli(bb.sdk, async () => {
-      const { intents, duetStatus } = await state.refresh();
-      if (duetStatus.state !== "ready")
-        throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
-      return { intents, prepareAgent };
-    }, catalog, moduleCliCommands(bb.sdk, moduleHost)),
+    createDuetCli(bb.sdk, async () => ({ intents: await freshTabs(), prepareAgent }), catalog,
+      { ...moduleCliCommands(bb.sdk, moduleHost), ...pageCommands }),
   );
 
   bb.events.on("thread.created", ({ thread }) => {

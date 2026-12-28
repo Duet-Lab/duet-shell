@@ -25,7 +25,10 @@ import {
 } from "./file-explorer";
 import { webAddress, type ViewerPage } from "./intent-pages";
 import { watchScroll } from "./web-scroll";
-import { holdPlace, intentPages, placeReached, reportWebScroll, savedWebPlace, waitingPlace, WEB_SITES, webTabId, type WebPlace } from "./web-pages";
+import {
+  holdPlace, intentPages, openSiteUrl, placeReached, reportWebScroll, savedWebPlace, waitingPlace, WEB_SITES, webLabel,
+  webTabId, type WebPlace,
+} from "./web-pages";
 import {
   cancelReclaimHostFocus,
   reclaimHostFocus,
@@ -649,6 +652,9 @@ function resolveSiteFromSubPath(subPath: string): {
       label: preset.label,
     };
   }
+  // A page the tab keeps open carries its address in its ID.
+  const kept = openSiteUrl(decoded);
+  if (kept) return { siteId: decoded, initialUrl: kept, label: webLabel(kept) };
   const url = normalizeUserUrl(decoded);
   return {
     siteId: decoded,
@@ -686,7 +692,7 @@ export function WebViewerPanel({ subPath }: PluginNavPanelProps) {
       if (restored || active.id !== intentId) return { restored };
       const page = intentPages.get(active);
       if (page?.kind === "web" && page.id === siteId) return { url: webAddress(page.url) ?? undefined };
-      return { restored: page ? undefined : savedWebPlace(active.page, siteId) };
+      return { restored: page ? undefined : savedWebPlace(active.page, siteId, active.open) };
     }} />;
 }
 

@@ -107,3 +107,16 @@ test("a tab that came back stands at the end of the row, before the Basket", asy
   await state.known(duetTab("C"));
   deepStrictEqual(ids(), ["A:active", "C:active", "B:basket"]);
 });
+
+test("tabs kept from an earlier answer are marked stale until Duet answers again", async () => {
+  const { server, state } = fixture();
+  await state.refresh();
+  equal(state.stale, null);
+  server.broken = true;
+  await state.refresh();
+  match(state.stale ?? "", /stalled/);
+  equal(state.snapshot.intents.length, 2);
+  server.broken = false;
+  await state.refresh();
+  equal(state.stale, null);
+});
