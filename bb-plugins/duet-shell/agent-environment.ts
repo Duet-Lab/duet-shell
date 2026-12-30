@@ -36,8 +36,11 @@ export function agentEnvironments(
       row = await api.get({ environmentId: row.id });
     }
     if (row.status !== "ready") throw new Error(row.statusMessage || "Environment is not ready.");
+    // A thread moved here before the first launch leaves an environment with no provider. BB allows
+    // one environment per project, host and path, so it is this folder's only one.
+    const foreignProvider = row.environmentProviderId !== null && row.environmentProviderId !== "project-checkout";
     if (row.hostId !== hostId || row.projectId !== projectId || row.path !== path ||
-        row.environmentProviderId !== "project-checkout" || row.heldBy?.startsWith("plugin:")) {
+        foreignProvider || row.heldBy?.startsWith("plugin:")) {
       throw new Error("BB returned a different environment. Check the project's checkout.");
     }
     return { projectId, environmentId: row.id, directory: path };

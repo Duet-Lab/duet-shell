@@ -16,7 +16,7 @@ async function fixture(t: TestContext) {
   const state = { broken: false };
   type Row = {
     id: string; projectId: string; hostId: string; path: string;
-    environmentProviderId: string; status: string;
+    environmentProviderId: string | null; status: string;
   };
   const rows: Row[] = [];
   const sdk = {
@@ -73,6 +73,17 @@ test("an agent that does not deploy gets no environment and does not start on ol
   await pick();
   state.broken = true;
   await rejects(pick(), /does not deploy/);
+});
+
+test("reuse the environment BB makes when a thread is moved into the folder", async t => {
+  const { rows, pick } = await fixture(t);
+  const first = await pick();
+  // update_environment_directory records no provider when the folder has no environment yet.
+  rows[0].environmentProviderId = null;
+  deepStrictEqual(await pick(), first);
+  equal(rows.length, 1);
+  rows[0].environmentProviderId = "worktree";
+  await rejects(pick(), /different environment/);
 });
 
 test("do not substitute another project or a failed environment", async t => {
