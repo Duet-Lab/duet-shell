@@ -8,10 +8,10 @@ import { randomBytes } from "node:crypto";
 import { moduleHostContract } from "./module-contract";
 import { moduleCliCommands } from "./module-tools";
 import { locate as locate_, parseAlphaLink, type Location } from "./alpha-links";
-import { existsSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
-import type { Stats } from "node:fs";
-import { extname, relative } from "node:path";
+import { createReadStream, existsSync } from "node:fs";
+import { Readable } from "node:stream";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { extname, relative, sep } from "node:path";
 import { addressName, childAddress, compareEntries, isAddress, isHiddenName } from "./addresses";
 import {
   defineRpcContract,
@@ -21,6 +21,10 @@ import {
   type StandardSchemaV1,
 } from "@get-bb/plugin-sdk";
 import { callDuet, locatePaths, type PathResult } from "./duet-api";
+import { saveDocument } from "./document-save";
+import type { SaveAnswer } from "./document-session";
+import { byteRange, mediaOf, pageRoot, readFileView, type FileView, type Part } from "./file-reader";
+import { MAX_EDITABLE_BYTES } from "./file-types";
 import { probeDuetAvailability } from "./duet-connection";
 import { modelCatalog } from "./model-catalog";
 import { MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
@@ -46,13 +50,13 @@ const WATCH_POLL_INTERVAL_MS = 2_000;
 const OPEN_FILE_WATCH_TTL_MS = 10 * 60_000;
 const MAX_OPEN_WATCHED_FILES = 32;
 
-const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 /** What Duet keeps of a search's results at most. */
 const MAX_REPORT_BYTES = 16 * 1024 * 1024;
 /** Tells windows that the results of a search changed: `{ticket, id}`. */
 export const SEARCH_RESULTS_CHANNEL = "search-results";
+/** A page may load a picture long after it has opened. */
+const PAGE_PREVIEW_MS = 60 * 60_000;
 const MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024;
-const BINARY_SNIFF_BYTES = 8192;
 
 const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".png": "image/png",
@@ -62,6 +66,8 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
 };
 
 /** A row of a folder: where a click goes, and the one address of the same thing for copying and keeping open. */
@@ -74,33 +80,12 @@ export interface AddressEntry {
   canonical: string;
 }
 
-/** `path` is the alpha path the file was asked for with. */
-export type WorkspaceFileResult =
-  | {
-      kind: "text";
-      path: string;
-      name: string;
-      size: number;
-      content: string;
-    }
-  | {
-      kind: "image";
-      path: string;
-      name: string;
-      size: number;
-      dataUrl: string;
-    }
-  | {
-      kind: "binary" | "too-large";
-      path: string;
-      name: string;
-      size: number;
-    };
-
 /** What an alpha path opens: a folder with its rows, or a file. */
 export type AddressResult =
   | { kind: "directory"; path: string; canonical: string; entries: AddressEntry[] }
-  | (WorkspaceFileResult & { canonical: string });
+  /** The text is still the version the window named. */
+  | { kind: "same"; path: string; canonical: string }
+  | (FileView & { canonical: string });
 
 /** A folder of a focus ticket, for the map of the explorer. */
 export interface FocusFolder {
@@ -145,6 +130,9 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 }
 
 type AddressRequest = { intentId: string; address: string };
+/** `known` is the version of a text the window already has, `part` the end of a long text to show. */
+type OpenAddressRequest = AddressRequest & { known?: string; part?: Part };
+type SaveRequest = AddressRequest & { content: string; expectedSha256: string };
 
 function isAddressRequest(value: unknown): value is AddressRequest {
   return (
@@ -223,11 +211,27 @@ export const rpcContract = defineRpcContract({
   },
   /** A folder with its rows, or a file, by its alpha path. */
   openAddress: {
-    input: schema<AddressRequest>(isAddressRequest, "Expected { intentId: non-empty string, address: string }"),
+    input: schema<OpenAddressRequest>(
+      (v) => isAddressRequest(v) && ["undefined", "string"].includes(typeof (v as OpenAddressRequest).known) &&
+        [undefined, "start", "end"].includes((v as OpenAddressRequest).part),
+      "Expected { intentId: non-empty string, address: string }"),
     output: schema<AddressResult>(
       (value) => isObjectRecord(value) && typeof value.kind === "string" && typeof value.path === "string",
       "Expected a folder or a file",
     ),
+  },
+  /** Replace the text of a file, if it is still the version the editor has seen. */
+  saveDocument: {
+    input: schema<SaveRequest>(
+      (v) => isAddressRequest(v) && typeof (v as SaveRequest).content === "string" &&
+        /^[0-9a-f]{64}$/.test(String((v as SaveRequest).expectedSha256)),
+      "Expected an address, a text and the version it replaces"),
+    output: schema<SaveAnswer>((v) => isObjectRecord(v) && typeof v.outcome === "string", "Expected the outcome of a save"),
+  },
+  /** Where to show an HTML page from, with the scripts and pictures of its folder, apart from BB itself. */
+  pagePreview: {
+    input: schema<AddressRequest>(isAddressRequest, "Expected an address"),
+    output: schema<{ url: string; folder: string }>((v) => isObjectRecord(v) && typeof v.url === "string", "Expected an address of a page"),
   },
   /** The folders of the tab's ticket, for the map of the explorer. */
   focusFolders: {
@@ -372,31 +376,6 @@ export const rpcContract = defineRpcContract({
     output: schema<null>((value) => value === null, "Expected null"),
   },
 });
-
-function isLikelyBinary(buffer: Buffer): boolean {
-  const limit = Math.min(buffer.length, BINARY_SNIFF_BYTES);
-  for (let i = 0; i < limit; i++) {
-    if (buffer[i] === 0) return true;
-  }
-  return false;
-}
-
-async function readFileAt(absolutePath: string, info: Stats, address: string): Promise<WorkspaceFileResult> {
-  const name = addressName(address);
-  const ext = extname(name).toLowerCase();
-  const imageMime = IMAGE_MIME_BY_EXT[ext];
-  const about = { path: address, name, size: info.size };
-
-  if (imageMime !== undefined) {
-    if (info.size > MAX_IMAGE_FILE_BYTES) return { kind: "too-large", ...about };
-    const bytes = await readFile(absolutePath);
-    return { kind: "image", ...about, dataUrl: `data:${imageMime};base64,${bytes.toString("base64")}` };
-  }
-  if (info.size > MAX_TEXT_FILE_BYTES) return { kind: "too-large", ...about };
-  const bytes = await readFile(absolutePath);
-  if (isLikelyBinary(bytes)) return { kind: "binary", ...about };
-  return { kind: "text", ...about, content: bytes.toString("utf8") };
-}
 
 export default async function plugin(bb: BbPluginApi) {
   let primaryHostId: string | undefined;
@@ -706,7 +685,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!found.info.isFile()) throw new Error("The address does not point to a file.");
       await refreshPrimaryHostId();
       if (!primaryHostId) throw new Error("BB's local machine is unavailable.");
-      if (link.selector && found.info.size > MAX_TEXT_FILE_BYTES)
+      if (link.selector && found.info.size > MAX_EDITABLE_BYTES)
         throw new Error("The file is too large to jump to a location in it.");
       return {
         target: { kind: "host" as const, hostId: primaryHostId, path: found.absolutePath },
@@ -724,7 +703,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { known: targets.filter((_, at) => { const row = found[at]; return row && !("error" in row) && row.exists; })
         .map(({ address }) => address) };
     },
-    async openAddress({ intentId, address }) {
+    async openAddress({ intentId, address, known, part }) {
       if (!isAddress(address)) throw new Error("Expected an alpha path.");
       let [found] = await locate([address]);
       // The notepad may be gone for any reason. It is made again on the way to it.
@@ -737,7 +716,9 @@ export default async function plugin(bb: BbPluginApi) {
       if (!entry.info.isDirectory() && !entry.info.isFile()) throw new Error("The address does not point to a file or a folder.");
       trackOpenFile(entry.absolutePath);
       if (!entry.info.isDirectory()) {
-        return { ...(await readFileAt(entry.absolutePath, entry.info, address)), canonical: entry.canonical };
+        const file = await explained(readFileView(entry.absolutePath, entry.info, address, addressName(address), part));
+        if (file.kind === "text" && file.sha256 === known) return { kind: "same" as const, path: address, canonical: entry.canonical };
+        return { ...file, canonical: entry.canonical };
       }
       const listed = (await readdir(entry.absolutePath, { withFileTypes: true }))
         .filter((row) => !isHiddenName(row.name));
@@ -754,6 +735,32 @@ export default async function plugin(bb: BbPluginApi) {
         return { ...row, canonical: one && !("error" in one) ? one.canonical : row.address };
       }).sort(compareEntries);
       return { kind: "directory" as const, path: address, canonical: entry.canonical, entries };
+    },
+    async saveDocument({ address, content, expectedSha256 }) {
+      if (!isAddress(address)) throw new Error("Expected an alpha path.");
+      // Resolved again for every save: the ticket may have moved since the file was opened.
+      const [found] = await locate([address]);
+      if (found && !("error" in found) && !found.exists) return { outcome: "gone" as const };
+      const entry = await entryAt(found);
+      if (!entry.info.isFile()) return { outcome: "gone" as const };
+      if (!primaryHostId) await refreshPrimaryHostId();
+      const answer = await explained(saveDocument(entry.absolutePath, content, expectedSha256, (request) =>
+        bb.sdk.files.write({ ...request, ...(primaryHostId ? { hostId: primaryHostId } : {}) })));
+      trackOpenFile(entry.absolutePath);
+      return answer;
+    },
+    async pagePreview({ address }) {
+      if (!isAddress(address)) throw new Error("Expected an alpha path.");
+      const { absolutePath, info, root } = await entryAt((await locate([address]))[0]);
+      if (!info.isFile()) throw new Error("The address does not point to a file.");
+      if (!primaryHostId) await refreshPrimaryHostId();
+      const rootPath = await pageRoot(absolutePath, await realpath(root));
+      // BB serves the page in a sandbox: its scripts run, but it is a stranger to BB and to every website.
+      const { baseUrl } = await explained(bb.sdk.files.createPreview({
+        rootPath, ttlMs: PAGE_PREVIEW_MS, ...(primaryHostId ? { hostId: primaryHostId } : {}),
+      }));
+      const path = relative(rootPath, absolutePath).split(sep).map(encodeURIComponent);
+      return { url: [baseUrl, ...path].join("/"), folder: [baseUrl, ...path.slice(0, -1), ""].join("/") };
     },
     async focusFolders({ intentId }) {
       return explained(callDuet<{ folders: FocusFolder[]; errors: string[] }>(
@@ -925,6 +932,35 @@ export default async function plugin(bb: BbPluginApi) {
             "sandbox; default-src 'none'; style-src 'unsafe-inline'",
         },
       });
+    } catch {
+      return new Response("Not found", { status: 404 });
+    }
+  });
+
+  // Video, sound and PDF for the browser's own players. Players ask for ranges, to start and to seek.
+  bb.http.route("GET", "/media", async (context) => {
+    const address = new URL(context.req.url).searchParams.get("address") ?? "";
+    if (state.availability.state !== "ready") return new Response("Duet unavailable", { status: 503 });
+    if (!isAddress(address)) return new Response("Missing address", { status: 400 });
+    try {
+      const { absolutePath, info } = await entryAt((await locate([address]))[0]);
+      const media = info.isFile() ? await mediaOf(absolutePath, info.size, addressName(address)) : null;
+      if (!media) return new Response("Not found", { status: 404 });
+      const range = byteRange(context.req.header("range") ?? null, info.size);
+      const headers: Record<string, string> = {
+        "Content-Type": media.mime,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+        // A sandbox would keep the browser's PDF viewer from starting. Only sound, pictures and PDF come from here.
+        ...(media.media === "pdf" ? {} : { "Content-Security-Policy": "sandbox; default-src 'none'" }),
+      };
+      if (range === "none") return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${info.size}` } });
+      const { start, end } = range ?? { start: 0, end: info.size - 1 };
+      if (range) headers["Content-Range"] = `bytes ${start}-${end}/${info.size}`;
+      headers["Content-Length"] = String(end - start + 1);
+      const stream = createReadStream(absolutePath, { start, end });
+      return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status: range ? 206 : 200, headers });
     } catch {
       return new Response("Not found", { status: 404 });
     }

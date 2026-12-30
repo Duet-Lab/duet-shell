@@ -8,7 +8,6 @@ import {
   type FormEvent,
 } from "react";
 import {
-  Markdown,
   experimental_Icon as Icon,
   experimental_SourceCode as SourceCode,
   useBbNavigate,
@@ -17,15 +16,20 @@ import {
   type ExperimentalPageTitle,
   type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
-import { relativeAddress } from "./addresses";
 import { AlphaDocument } from "./alpha-document";
+import type { SessionStatus } from "./document-session";
 import { useActiveIntent } from "./active-intent";
 import {
   Breadcrumb, CopyAddressButton, FolderMap, FolderTree, forgetPlace, isKnownFolder, markFolders, PinButton, rememberPlace,
   SearchBar,
 } from "./file-explorer";
+import { formatByteSize, type NoticeFile } from "./file-notice";
 import { parseMarkdownDocument } from "./frontmatter";
+import { FrontmatterCard } from "./frontmatter-card";
 import { webAddress, type ViewerPage } from "./intent-pages";
+import { withImageUrls } from "./markdown-images";
+import { MediaView } from "./media-view";
+import { NoticeScreen } from "./notice-view";
 import { watchScroll } from "./web-scroll";
 import {
   holdPlace, intentPages, openSiteUrl, placeReached, reportWebScroll, savedWebPlace, waitingPlace, WEB_SITES, webLabel,
@@ -119,39 +123,11 @@ function decodeIntentSubPath(subPath: string): { path: string; intentId?: string
     : { path: decoded };
 }
 
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+/** A page: looked at first, and edited as source. */
+const isPagePath = (path: string): boolean => /\.html?$/i.test(path);
 
 function isMarkdownPath(path: string): boolean {
   return /\.(?:md|mdx|markdown)$/i.test(path);
-}
-
-/** Point the relative images of a document at the plugin's own route, by their alpha paths. */
-function rewriteRelativeMarkdownImages(
-  markdownBody: string,
-  documentAddress: string,
-): string {
-  return markdownBody.replace(
-    /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g,
-    (full, alt: string, rawSrc: string, title: string | undefined) => {
-      let decodedSrc = rawSrc;
-      try {
-        decodedSrc = decodeURIComponent(rawSrc);
-      } catch {
-        // Keep as-is if not percent-encoded.
-      }
-      const resolved = relativeAddress(documentAddress, decodedSrc);
-      if (resolved === null) return full;
-      const params = new URLSearchParams({ address: resolved });
-      const assetUrl = `/api/v1/plugins/duet-shell/http/asset?${params}`;
-      return title !== undefined
-        ? `![${alt}](${assetUrl} "${title}")`
-        : `![${alt}](${assetUrl})`;
-    },
-  );
 }
 
 const MARKDOWN_DOCUMENT_CSS = `
@@ -252,19 +228,66 @@ export function FileViewerPanel({ subPath }: PluginNavPanelProps) {
   return <FileViewer key={subPath} subPath={subPath} />;
 }
 
+type EditorModule = typeof import("./document-editor");
+let editorModule: EditorModule | null = null;
+
+/** The editor is loaded with the first text. Null while it loads, "failed" when this window can't get it. */
+function useEditor(needed: boolean): EditorModule | "failed" | null {
+  const [state, setState] = useState<EditorModule | "failed" | null>(editorModule);
+  useEffect(() => {
+    if (!needed || state !== null) return;
+    let gone = false;
+    import("./document-editor").then(
+      (loaded) => {
+        editorModule = loaded;
+        if (!gone) setState(loaded);
+      },
+      () => { if (!gone) setState("failed"); },
+    );
+    return () => { gone = true; };
+  }, [needed, state]);
+  return state;
+}
+
+type MarkdownMode = "preview" | "source";
+// Which texts this window showed last. The text itself, with what isn't saved, is with the editor:
+// while it keeps one, coming back to it doesn't start with an empty page.
+const RECENT_TEXTS = 30;
+const recentTexts = new Map<string, Extract<AddressResult, { kind: "text" }>>();
+const modes = new Map<string, MarkdownMode>();
+
+function recentText(address: string): AddressResult | null {
+  const file = recentTexts.get(address);
+  return file && editorModule?.hasOpenDocument(file.canonical) ? file : null;
+}
+
+function rememberText(address: string, file: AddressResult) {
+  recentTexts.delete(address);
+  if (file.kind === "text") recentTexts.set(address, file);
+  if (recentTexts.size > RECENT_TEXTS) recentTexts.delete(recentTexts.keys().next().value!);
+}
+
+/** Files change unseen when nobody has asked about them for ten minutes; this asks in time. */
+const LOOK_AGAIN_MS = 4 * 60_000;
+
 function FileViewer({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
   const activeIntent = useActiveIntent();
   // The alpha path of a document or a folder. Without one, the map of the tab's folders.
   const { path: address, intentId } = useMemo(() => decodeIntentSubPath(subPath), [subPath]);
-  const [file, setFile] = useState<AddressResult | null>(null);
+  const [file, setFile] = useState<AddressResult | null>(() => recentText(address));
+  const [known] = useState(file !== null);
+  const [reload, setReload] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [look, setLook] = useState(0);
+  const [status, setStatus] = useState<SessionStatus | null>(null);
   const documentIntentId = intentId ?? activeIntent?.id;
   const canonical = file?.canonical;
-  const [markdownMode, setMarkdownMode] = useState<"preview" | "source">(
-    "preview",
-  );
+  const [markdownMode, setMarkdownMode] = useState<MarkdownMode>(() => modes.get(address) ?? "preview");
+  const chooseMode = (mode: MarkdownMode) => {
+    modes.set(address, mode);
+    setMarkdownMode(mode);
+  };
 
   useEffect(() => {
     if (!documentIntentId) {
@@ -288,88 +311,64 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     else if (isFolder) rememberPlace(documentIntentId, address);
   }, [documentIntentId, isFolder, address, error]);
 
-  const resolvedRequest = useMemo(
-    () => address && documentIntentId ? { address, intentId: documentIntentId } : null,
-    [address, documentIntentId],
-  );
-
+  const isText = file?.kind === "text";
+  const editor = useEditor(isText || file?.kind === "bytes");
   const requestSeqRef = useRef(0);
+  const partRef = useRef<"start" | "end">("start");
 
-  const fetchDocument = useCallback(
-    (req: { address: string; intentId: string }, mode: "initial" | "reload" | "refresh") => {
-      const seq = ++requestSeqRef.current;
-      if (mode !== "refresh") setIsLoading(true);
-      rpc.call("openAddress", req).then(
-        (result) => {
-          if (seq !== requestSeqRef.current) return;
-          if (mode === "initial") {
-            setFile(result);
-            setMarkdownMode("preview");
-          } else {
-            setFile((prev) => {
-              if (prev?.path !== result.path) {
-                setMarkdownMode("preview");
-              }
-              return result;
-            });
-          }
-          setError(null);
-          setIsLoading(false);
-        },
-        (cause: unknown) => {
-          if (seq !== requestSeqRef.current) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
-          setIsLoading(false);
-        },
-      );
-    },
-    [rpc],
-  );
+  const showFile = useCallback((next: AddressResult) => {
+    rememberText(address, next);
+    setFile(next);
+    setError(null);
+  }, [address]);
 
-  const loadFile = useCallback(() => {
-    if (!resolvedRequest) {
-      requestSeqRef.current += 1;
-      setFile(null);
-      setError(null);
-      return;
-    }
-    fetchDocument(resolvedRequest, "reload");
-  }, [fetchDocument, resolvedRequest]);
+  const fetchDocument = useCallback(() => {
+    if (!address || !documentIntentId) return;
+    const seq = ++requestSeqRef.current;
+    rpc.call("openAddress", { address, intentId: documentIntentId, part: partRef.current }).then(
+      (result) => { if (seq === requestSeqRef.current) showFile(result); },
+      (cause: unknown) => {
+        if (seq !== requestSeqRef.current) return;
+        recentTexts.delete(address);
+        setFile(null);
+        setError(cause instanceof Error ? cause.message : String(cause));
+      },
+    );
+  }, [rpc, address, documentIntentId, showFile]);
+
+  // A text looks at the disk by itself: only its editor knows what is being saved.
+  const editing = isText && editor !== null && editor !== "failed";
+  const refresh = useCallback(() => {
+    if (editing) setLook((count) => count + 1);
+    else fetchDocument();
+  }, [editing, fetchDocument]);
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
 
   useEffect(() => {
-    if (!resolvedRequest) {
-      requestSeqRef.current += 1;
-      setFile(null);
-      setError(null);
-      return () => {
-        requestSeqRef.current += 1;
-      };
-    }
-    fetchDocument(resolvedRequest, "initial");
-    const onFocus = () => {
-      fetchDocument(resolvedRequest, "refresh");
-    };
-    window.addEventListener("focus", onFocus);
+    if (!address || !documentIntentId) return;
+    if (!known) fetchDocument();
+    const again = () => refreshRef.current();
+    const timer = window.setInterval(again, LOOK_AGAIN_MS);
+    window.addEventListener("focus", again);
     return () => {
       requestSeqRef.current += 1;
-      window.removeEventListener("focus", onFocus);
+      window.clearInterval(timer);
+      window.removeEventListener("focus", again);
     };
-  }, [fetchDocument, resolvedRequest]);
+  }, [address, documentIntentId, fetchDocument, known]);
 
-  useRealtime(WORKSPACE_CHANGED_CHANNEL, () => {
-    if (!resolvedRequest) return;
-    fetchDocument(resolvedRequest, "refresh");
-  });
+  const lookAgain = useCallback(() => {
+    recentTexts.delete(address);
+    setFile(null);
+    setStatus(null);
+    fetchDocument();
+  }, [address, fetchDocument]);
 
-  const isMarkdown = file?.kind === "text" && isMarkdownPath(file.path);
-  const parsedMarkdown = useMemo(() => {
-    if (!isMarkdown || file?.kind !== "text") return null;
-    const parsed = parseMarkdownDocument(file.content);
-    return {
-      ...parsed,
-      body: rewriteRelativeMarkdownImages(parsed.body, file.path),
-    };
-  }, [isMarkdown, file]);
+  useRealtime(WORKSPACE_CHANGED_CHANNEL, () => refreshRef.current());
+
+  const hasModes = (isText || file?.kind === "bytes") && (isMarkdownPath(file.path) || isPagePath(file.path));
+  const mode: MarkdownMode = hasModes ? markdownMode : "source";
 
   if (!documentIntentId) {
     return (
@@ -379,54 +378,48 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     );
   }
 
+  const size = file === null || file.kind === "directory" || file.kind === "same" ? null : isText && status ? status.size : file.size;
+  const about = file !== null && file.kind !== "directory" && file.kind !== "same"
+    ? { address: file.canonical, absolutePath: file.absolutePath, size: file.size } : null;
+
   return (
-    <div className="flex h-full min-h-0 w-full flex-col bg-background text-foreground">
+    <div data-duet-file-page="" className="flex h-full min-h-0 w-full flex-col bg-background text-foreground">
       <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-border px-3 text-xs">
         <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
           <Breadcrumb intentId={documentIntentId} address={address} />
-          {file !== null && file.kind !== "directory" ? (
-            <span className="shrink-0 text-muted-foreground">
-              · {formatByteSize(file.size)}
-            </span>
-          ) : null}
+          {size !== null ? <span className="shrink-0 text-muted-foreground">· {formatByteSize(size)}</span> : null}
+          <SaveNote status={status} />
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {canonical ? <CopyAddressButton address={canonical} /> : null}
           {canonical && activeIntent?.id === documentIntentId ? <PinButton tab={activeIntent} address={canonical} /> : null}
-          {isMarkdown ? (
+          {hasModes ? (
             <div
               role="group"
-              aria-label="Markdown view mode"
+              aria-label="View mode"
               className="inline-flex items-center rounded-md border border-border p-0.5"
             >
-              <button
-                type="button"
-                onClick={() => setMarkdownMode("preview")}
-                className={`rounded px-2 py-0.5 text-xs transition-colors ${
-                  markdownMode === "preview"
-                    ? "bg-muted font-medium text-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Preview
-              </button>
-              <button
-                type="button"
-                onClick={() => setMarkdownMode("source")}
-                className={`rounded px-2 py-0.5 text-xs transition-colors ${
-                  markdownMode === "source"
-                    ? "bg-muted font-medium text-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                Source
-              </button>
+              {(["preview", "source"] as const).map((one) => (
+                <button
+                  key={one}
+                  type="button"
+                  aria-pressed={markdownMode === one}
+                  onClick={() => chooseMode(one)}
+                  className={`rounded px-2 py-0.5 text-xs transition-colors ${
+                    markdownMode === one
+                      ? "bg-muted font-medium text-foreground"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {one === "preview" ? "Preview" : "Source"}
+                </button>
+              ))}
             </div>
           ) : null}
           {address ? <button
             type="button"
-            onClick={loadFile}
-            title="Reload from disk"
+            onClick={() => { setReload((count) => count + 1); refresh(); }}
+            title="Look at the disk again. Text that isn't saved stays."
             aria-label="Reload from disk"
             className="inline-flex h-6 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
@@ -459,10 +452,7 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
         </div>
         </>
       ) : (
-      <div
-        className="min-h-0 flex-1 overflow-auto"
-        style={{ containerType: "inline-size" }}
-      >
+      <div className="min-h-0 flex-1 overflow-auto" style={{ containerType: "inline-size" }}>
         <style>{MARKDOWN_DOCUMENT_CSS}</style>
         {error !== null ? (
           <div className="p-6">
@@ -473,57 +463,78 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
               {error}
             </p>
           </div>
-        ) : file === null || (isLoading && file.path !== address) ? (
+        ) : file === null || about === null || file.kind === "same" || ((isText || file.kind === "bytes") && editor === null) ? (
           <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
             Loading {address}…
           </div>
         ) : file.kind === "image" ? (
-          <div className="flex min-h-full items-center justify-center p-6">
-            <img
-              src={file.dataUrl}
-              alt={file.name}
-              className="max-h-[80vh] max-w-full rounded-md border border-border object-contain"
-            />
-          </div>
-        ) : file.kind === "too-large" ? (
-          <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
-            File is too large to preview ({formatByteSize(file.size)}).
-          </div>
-        ) : file.kind !== "text" ? (
-          <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
-            Binary file ({formatByteSize(file.size)}) cannot be rendered as
-            text.
-          </div>
-        ) : parsedMarkdown !== null && markdownMode === "preview" ? (
-          <div className="duet-md-doc mx-auto max-w-3xl px-6 py-7 md:px-10">
-            {parsedMarkdown.invalidFrontmatter !== undefined ? (
-              <div className="mb-6 whitespace-pre-wrap rounded-lg border border-border bg-muted/35 px-3.5 py-2.5 text-xs">
-                {parsedMarkdown.invalidFrontmatter}
-              </div>
-            ) : null}
-            {parsedMarkdown.frontmatter.length > 0 ? (
-              <dl className="mb-6 flex flex-wrap gap-x-5 gap-y-1.5 rounded-lg border border-border bg-muted/35 px-3.5 py-2.5 text-xs">
-                {parsedMarkdown.frontmatter.map(({ key, value }) => (
-                  <div key={key} className="inline-flex items-baseline gap-1.5">
-                    <dt className="text-muted-foreground">{key}:</dt>
-                    <dd className="whitespace-pre-wrap font-medium text-foreground">{value}</dd>
-                  </div>
-                ))}
-              </dl>
-            ) : null}
-            <AlphaDocument key={documentIntentId + ":" + file.path} intentId={documentIntentId} content={parsedMarkdown.body} />
-          </div>
+          <ImageView key={file.dataUrl.length} url={file.dataUrl} name={file.name} file={about} />
+        ) : file.kind === "media" ? (
+          <MediaView file={about} media={file.media} version={file.version} name={file.name} />
+        ) : file.kind === "other" ? (
+          <NoticeScreen file={about} trouble={file.reason === "format" ? { kind: "format", type: file.type } : { kind: "image-too-large" }} />
+        ) : editor === "failed" || editor === null ? (
+          <PlainView file={file} intentId={documentIntentId} mode={mode} />
+        ) : file.kind === "text" ? (
+          <editor.TextDocument key={file.canonical} file={file} intentId={documentIntentId} mode={mode} look={look} reload={reload}
+            onStatus={setStatus} onLeft={lookAgain} />
         ) : (
-          <div className="min-h-full">
-            <SourceCode
-              content={file.content}
-              path={sourceCachePath(file.path, file.content)}
-            />
-          </div>
+          <editor.RawText key={file.canonical} file={file} intentId={documentIntentId} mode={mode} reload={reload}
+            onPart={(part) => { partRef.current = part; fetchDocument(); }} />
         )}
       </div>
       )}
     </div>
+  );
+}
+
+/** Whether what the person typed is on disk. */
+function SaveNote({ status }: { status: SessionStatus | null }) {
+  if (!status) return null;
+  if (!status.dirty) return status.saved ? <span role="status" className="shrink-0 text-muted-foreground">Saved</span> : null;
+  const { problem, failure } = status;
+  if (problem === null && failure === null) return <span role="status" className="shrink-0 text-muted-foreground">Saving…</span>;
+  const reason = problem === null ? failure : {
+    conflict: "The file changed on disk.", gone: "The file isn't there any more.", other: "Something else has taken the file's place.",
+  }[problem.kind];
+  return (
+    <span role="alert" className="flex min-w-0 shrink-0 text-destructive"
+      title={`${reason}${status.kept ? " Your text is kept in this browser." : ""}`}>
+      <span className="shrink-0 font-medium">Not saved</span>
+      {problem === null ? <span className="max-w-64 truncate">: {failure}</span> : null}
+    </span>
+  );
+}
+
+function ImageView({ url, name, file }: { url: string; name: string; file: NoticeFile }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) return <NoticeScreen file={file} trouble={{ kind: "unplayable", what: "image" }} />;
+  return (
+    <div className="flex min-h-full items-center justify-center p-6">
+      <img src={url} alt={name} onError={() => setFailed(true)} className="max-h-[80vh] max-w-full rounded-md border border-border object-contain" />
+    </div>
+  );
+}
+
+/** Reading without the editor, for a window that couldn't load it: after an update it may ask for a file that is gone. */
+function PlainView({ file, intentId, mode }: {
+  file: Extract<AddressResult, { kind: "text" | "bytes" }>; intentId: string; mode: MarkdownMode;
+}) {
+  const content = useMemo(() => file.kind === "text" ? file.content
+    : new TextDecoder().decode(Uint8Array.from(atob(file.base64), (char) => char.charCodeAt(0))), [file]);
+  const parsed = useMemo(() => parseMarkdownDocument(content), [content]);
+  return (
+    <>
+      <p role="alert" className="border-b border-border bg-warning/15 px-3 py-1.5 text-xs">
+        The editor didn't load, so this text is only shown. Reload the window to edit it.
+      </p>
+      {mode === "preview" && isMarkdownPath(file.path) ? (
+        <div className="duet-md-doc mx-auto max-w-3xl px-6 py-7 md:px-10">
+          <FrontmatterCard {...parsed} />
+          <AlphaDocument intentId={intentId} content={withImageUrls(parsed.body, file.canonical)} />
+        </div>
+      ) : <SourceCode content={content} path={sourceCachePath(file.path, content)} />}
+    </>
   );
 }
 

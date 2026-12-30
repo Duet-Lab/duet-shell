@@ -6,6 +6,26 @@ import type { rpcContract } from "./server";
 
 const LINK_ATTRIBUTES = ["data-duet-address", "role", "tabindex", "title"];
 
+/** Open what an alpha path in a document leads to: a file beside the document, a folder in the explorer. */
+export function useOpenAddress(intentId: string, onNotice: (text: string) => void): (address: string) => Promise<void> {
+  const rpc = useRpc<typeof rpcContract>();
+  const nav = useBbNavigate();
+  const seq = useRef(0);
+  useEffect(() => () => { ++seq.current; }, [intentId]);
+  return async (address) => {
+    const n = ++seq.current;
+    onNotice("");
+    try {
+      const result = await rpc.call("alphaTarget", { intentId, address });
+      if (seq.current !== n) return;
+      // A folder has nothing to show in a side tab: it opens in the explorer.
+      if ("folder" in result) showAddress(nav, intentId, result.folder);
+      else if (!nav.experimental_openFilePreview(result.location ? { ...result, opener: "alpha-source" } : result))
+        throw new Error("BB did not open the side tab.");
+    } catch (err) { if (seq.current === n) onNotice(err instanceof Error ? err.message : String(err)); }
+  };
+}
+
 // Keep BB's normal Markdown renderer (tables, lists, images and selection).
 // Only an entire inline literal can be an address. Examples in fences stay inert.
 // A literal becomes a link once Duet says it leads somewhere: `@scope/package`
@@ -14,10 +34,9 @@ export function AlphaDocument({ content, intentId }: {
   content: string; intentId: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const seq = useRef(0);
   const rpc = useRpc<typeof rpcContract>();
-  const nav = useBbNavigate();
   const [notice, setNotice] = useState("");
+  const open = useOpenAddress(intentId, setNotice);
   const [known, setKnown] = useState<ReadonlySet<string>>(() => new Set());
   // Literals Duet has answered about. One still on its way to Duet is asked about again if this
   // effect starts over meanwhile, or it would stay plain text for good.
@@ -59,20 +78,8 @@ export function AlphaDocument({ content, intentId }: {
     decorate();
     const observer = new MutationObserver(decorate);
     observer.observe(el,{ childList:true,characterData:true,subtree:true });
-    return () => { current = false; observer.disconnect(); ++seq.current; };
+    return () => { current = false; observer.disconnect(); };
   }, [content,intentId,known,rpc]);
-  const open = async (address: string) => {
-    const n = ++seq.current;
-    setNotice("");
-    try {
-      const result = await rpc.call("alphaTarget", { intentId, address });
-      if (seq.current !== n) return;
-      // A folder has nothing to show in a side tab: it opens in the explorer.
-      if ("folder" in result) showAddress(nav, intentId, result.folder);
-      else if (!nav.experimental_openFilePreview(result.location ? {...result,opener:"alpha-source"} : result))
-        throw new Error("BB did not open the side tab.");
-    } catch (err) { if (seq.current === n) setNotice(err instanceof Error ? err.message : String(err)); }
-  };
   return <>
     <style>{".duet-md-doc [data-duet-address]{text-decoration:underline;text-underline-offset:3px;color:var(--primary);cursor:pointer}"}</style>
     {notice && <p role="alert" className="sticky top-0 z-10 bg-background p-2 text-destructive">{notice}</p>}

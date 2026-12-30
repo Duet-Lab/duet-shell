@@ -142,7 +142,8 @@ const HIDDEN_NAMES = new Set([".DS_Store", ".git"]);
 
 /** Names a folder listing leaves out: the system's own files and temporary ones. */
 export function isHiddenName(name: string): boolean {
-  return HIDDEN_NAMES.has(name) || /^\..*\.tmp$/.test(name);
+  // `.bb-write-…` is a file BB is about to rename over the one it saves.
+  return HIDDEN_NAMES.has(name) || /^\..*\.tmp$/.test(name) || name.startsWith(".bb-write-");
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
