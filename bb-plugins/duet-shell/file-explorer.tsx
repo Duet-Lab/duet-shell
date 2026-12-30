@@ -156,6 +156,8 @@ export function PinButton({ tab, address }: { tab: Pick<OpenableTab, "id" | "ope
 export function Breadcrumb({ intentId, address }: { intentId: string; address: string }) {
   const navigate = useBbNavigate();
   const trail = addressTrail(address);
+  const folders = trail.slice(0, -1);
+  const current = trail.at(-1);
   return (
     <nav aria-label="Path" className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
       <button
@@ -167,26 +169,30 @@ export function Breadcrumb({ intentId, address }: { intentId: string; address: s
       >
         <Icon name="Home" className="size-3.5" aria-hidden="true" />
       </button>
-      {trail.map((step, index) => {
-        const last = index === trail.length - 1;
-        return (
-          <span key={step.address} className={`flex items-center gap-1 ${last ? "min-w-0" : "shrink-0"}`}>
-            <Icon name="ChevronRight" className="size-3 shrink-0 opacity-60" aria-hidden="true" />
-            {last ? (
-              <span className="truncate font-medium text-foreground" title={step.address}>{step.name}</span>
-            ) : (
+      {/* In a narrow window the folders give way first, so the name of what is open stays readable. */}
+      {folders.length > 0 ? (
+        <span className="flex min-w-0 shrink-[99999] items-center gap-1 overflow-hidden">
+          {folders.map((step) => (
+            <span key={step.address} className="flex min-w-8 items-center gap-1">
+              <Icon name="ChevronRight" className="size-3 shrink-0 opacity-60" aria-hidden="true" />
               <button
                 type="button"
                 title={step.address}
-                className="max-w-48 truncate rounded px-1 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+                className="min-w-0 max-w-48 truncate rounded px-1 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
                 onClick={() => showAddress(navigate, intentId, step.address)}
               >
                 {step.name}
               </button>
-            )}
-          </span>
-        );
-      })}
+            </span>
+          ))}
+        </span>
+      ) : null}
+      {current ? (
+        <span className="flex min-w-0 items-center gap-1">
+          <Icon name="ChevronRight" className="size-3 shrink-0 opacity-60" aria-hidden="true" />
+          <span className="truncate font-medium text-foreground" title={current.address}>{current.name}</span>
+        </span>
+      ) : null}
     </nav>
   );
 }
