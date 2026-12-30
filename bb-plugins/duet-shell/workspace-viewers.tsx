@@ -24,6 +24,7 @@ import {
   Breadcrumb, CopyAddressButton, FolderMap, FolderTree, forgetPlace, isKnownFolder, markFolders, PinButton, rememberPlace,
   SearchBar,
 } from "./file-explorer";
+import { parseMarkdownDocument } from "./frontmatter";
 import { webAddress, type ViewerPage } from "./intent-pages";
 import { watchScroll } from "./web-scroll";
 import {
@@ -126,39 +127,6 @@ function formatByteSize(bytes: number): string {
 
 function isMarkdownPath(path: string): boolean {
   return /\.(?:md|mdx|markdown)$/i.test(path);
-}
-
-interface ParsedMarkdownDocument {
-  frontmatter: ReadonlyArray<{ key: string; value: string }>;
-  body: string;
-}
-
-function parseMarkdownDocument(raw: string): ParsedMarkdownDocument {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
-  if (!match) {
-    return { frontmatter: [], body: raw };
-  }
-  const fields: Array<{ key: string; value: string }> = [];
-  for (const line of match[1]!.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const colon = trimmed.indexOf(":");
-    if (colon <= 0) continue;
-    const key = trimmed.slice(0, colon).trim();
-    let value = trimmed.slice(colon + 1).trim();
-    if (
-      value.length >= 2 &&
-      ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'")))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (key) fields.push({ key, value });
-  }
-  return {
-    frontmatter: fields,
-    body: raw.slice(match[0].length),
-  };
 }
 
 /** Point the relative images of a document at the plugin's own route, by their alpha paths. */
@@ -398,7 +366,7 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
     if (!isMarkdown || file?.kind !== "text") return null;
     const parsed = parseMarkdownDocument(file.content);
     return {
-      frontmatter: parsed.frontmatter,
+      ...parsed,
       body: rewriteRelativeMarkdownImages(parsed.body, file.path),
     };
   }, [isMarkdown, file]);
@@ -528,12 +496,17 @@ function FileViewer({ subPath }: PluginNavPanelProps) {
           </div>
         ) : parsedMarkdown !== null && markdownMode === "preview" ? (
           <div className="duet-md-doc mx-auto max-w-3xl px-6 py-7 md:px-10">
+            {parsedMarkdown.invalidFrontmatter !== undefined ? (
+              <div className="mb-6 whitespace-pre-wrap rounded-lg border border-border bg-muted/35 px-3.5 py-2.5 text-xs">
+                {parsedMarkdown.invalidFrontmatter}
+              </div>
+            ) : null}
             {parsedMarkdown.frontmatter.length > 0 ? (
               <dl className="mb-6 flex flex-wrap gap-x-5 gap-y-1.5 rounded-lg border border-border bg-muted/35 px-3.5 py-2.5 text-xs">
                 {parsedMarkdown.frontmatter.map(({ key, value }) => (
                   <div key={key} className="inline-flex items-baseline gap-1.5">
                     <dt className="text-muted-foreground">{key}:</dt>
-                    <dd className="font-medium text-foreground">{value}</dd>
+                    <dd className="whitespace-pre-wrap font-medium text-foreground">{value}</dd>
                   </div>
                 ))}
               </dl>
