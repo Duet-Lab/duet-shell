@@ -1,4 +1,4 @@
-import { agentByName, agentProjects, deployAgent, listAgents, portraitCandidates } from "./agent-target";
+import { agentByName, agentProjects, deployAgent, listAgents, portraitCandidates, type AgentSource } from "./agent-target";
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
 import { createDuetCli, resolveCallerTab, spawnThread } from "./duet-spawn";
@@ -23,18 +23,19 @@ import {
 import { callDuet, locatePaths, type PathResult } from "./duet-api";
 import { probeDuetAvailability } from "./duet-connection";
 import { modelCatalog } from "./model-catalog";
-import { firstMessage, MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
+import { MANAGER, openTicket, type OpenRequest, type OpenResult } from "./open-ticket";
+import { threadStarter, type StartRequest } from "./first-thread";
 import { tabSections } from "./tab-sections";
 import { createTabSelection } from "./tab-selection";
 import {
-  tabForTicket, threadDestination, type DuetTab, type OpenPage, type SavedPage, type SearchPage, type TabPlace,
+  threadDestination, type DuetTab, type OpenPage, type SavedPage, type SearchPage, type TabPlace,
 } from "./tabs";
 import { createSearchRuns, type RunPortion } from "./search-runs";
 import type { SearchRoot, Skipped } from "./search-engine";
 import { createSearchControl, SearchError, type RunOutcome, type SearchPatch } from "./search-control";
 import { parseReport, reportAddress, ReportError, type SearchReport } from "./search-report";
 import { createTabsState, type TabsSnapshot } from "./tabs-state";
-import { threadTickets } from "./thread-ticket";
+import { hasThreads, threadTickets } from "./thread-ticket";
 import { resolveProjectEntry } from "./project-entry";
 import type { NavigatorBoard, NavigatorWorkspace } from "./navigator-api";
 
@@ -159,9 +160,9 @@ const isIntentRequest = (value: unknown): value is { intentId: string } =>
 
 export const rpcContract = defineRpcContract({
   listAgents: {
-    input: schema<{ tab?: string } | null>(
-      (v) => v === null || (isObjectRecord(v) && (v.tab === undefined || typeof v.tab === "string")),
-      "Expected optional tab or null",
+    input: schema<AgentSource | null>(
+      (v) => v === null || (isObjectRecord(v) && (typeof v.tab === "string" || typeof v.project === "string")),
+      "Expected a tab, a project or null",
     ),
     output: schema<{ name: string; icon: string; group?: string }[]>(
       (v) =>
@@ -177,34 +178,28 @@ export const rpcContract = defineRpcContract({
     ),
   },
   agentPortraits: {
-    input: schema<{ tab?: string } | null>(
-      (v) => v === null || (isObjectRecord(v) && (v.tab === undefined || typeof v.tab === "string")),
-      "Expected optional tab or null",
+    input: schema<AgentSource | null>(
+      (v) => v === null || (isObjectRecord(v) && (typeof v.tab === "string" || typeof v.project === "string")),
+      "Expected a tab, a project or null",
     ),
     output: schema<Record<string, string>>(
       (v) => isObjectRecord(v) && Object.values(v).every(a => typeof a === "string"),
       "Expected agent portraits",
     ),
   },
-  prepareAgent: {
-    input: schema<{
-      name: string;
-      tab: string;
-      providerId?: string;
-    }>(
-      (v) =>
-        isObjectRecord(v) &&
-        typeof v.name === "string" &&
-        typeof v.tab === "string" &&
-        (v.providerId === undefined || typeof v.providerId === "string"),
-      "Expected agent and ticket",
+  /**
+   * Start a thread of an agent in a tab. `unconfirmed` says that BB may have started
+   * it all the same: sending again could make a second one.
+   */
+  startThread: {
+    input: schema<StartRequest>(
+      (v) => isObjectRecord(v) && typeof v.tab === "string" && typeof v.agent === "string" && isObjectRecord(v.request) &&
+        typeof v.request.providerId === "string" && Array.isArray(v.request.input),
+      "Expected a tab, an agent and a request",
     ),
-    output: schema<AgentTarget>(
-      (v) =>
-        isObjectRecord(v) &&
-        typeof v.projectId === "string" &&
-        typeof v.environmentId === "string",
-      "Expected agent target",
+    output: schema<{ threadId: string } | { error: string; unconfirmed: boolean }>(
+      (v) => isObjectRecord(v) && (typeof v.threadId === "string" || typeof v.error === "string"),
+      "Expected a thread or the reason there is none",
     ),
   },
   /** A link in a document: a file to show beside it, or a folder to open in the main area. */
@@ -540,10 +535,10 @@ export default async function plugin(bb: BbPluginApi) {
     return { projectId, environmentId };
   }
 
-  // One launch per created tab. The window asks for the result separately, so a
+  // One launch per created tab of a ticket with a name. The window asks for the result separately, so a
   // saved page can be on screen meanwhile.
   const managers = new Map<string, Promise<string>>();
-  async function startManager(ticket: string, prompt?: string): Promise<string> {
+  async function startManager(ticket: string): Promise<string> {
     const execution = await catalog.resolve(MANAGER.model, MANAGER.effort);
     const { projectId, environmentId } = await prepareAgent(MANAGER.agent, ticket, execution.providerId);
     const thread = await spawnThread(bb.sdk, {
@@ -551,7 +546,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...execution,
       projectId,
       environment: { type: "reuse", environmentId },
-      input: [{ type: "text", text: firstMessage(prompt), mentions: [] }],
+      input: [{ type: "text", text: MANAGER.message, mentions: [] }],
       title: MANAGER.title,
     });
     return thread.id;
@@ -565,6 +560,31 @@ export default async function plugin(bb: BbPluginApi) {
     if (duetStatus.state !== "ready")
       throw new PluginCliError(duetStatus.message, { code: "duet_unavailable" });
     return intents;
+  };
+  /** The sidebar keeps showing the last answer when Duet doesn't give one; nothing may act on it. */
+  const confirmedTabs = async () => {
+    const intents = await freshTabs();
+    if (state.stale !== null) {
+      throw new PluginCliError(`Duet didn't confirm the workspace tabs: ${state.stale}`, {
+        code: "duet_unavailable", hint: "Try again in a moment. Report it to the user if it keeps failing.",
+      });
+    }
+    return intents;
+  };
+  const startThread = threadStarter({
+    freshTabs: confirmedTabs,
+    hasThreads: (sectionId) => hasThreads(bb.sdk.threads, sectionId),
+    prepareAgent,
+    spawn: (request) => spawnThread(bb.sdk, request),
+  });
+  /** The agents of a tab or of a project. An older Duet would answer about a project with the agents of no ticket at all. */
+  const offeredAgents = async (source: AgentSource | null) => {
+    if (source && "project" in source) {
+      // Right after a reload the plugin hasn't read the tabs yet.
+      const { intents } = state.snapshot.intents.length ? state.snapshot : await state.refresh();
+      if (intents.length && !intents.some(({ projects }) => projects)) refuse("This version of Duet can't tell which agents a new ticket has. Update Duet.");
+    }
+    return listAgents(backendUrl(), source ?? undefined);
   };
   const control = createSearchControl({
     freshTabs,
@@ -596,16 +616,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { open: answer.open, deleted: answer.deleted ?? [], ...(answer.deleteError ? { deleteError: answer.deleteError } : {}) };
   };
   const pageCommands = pageCliCommands({
-    async tabs() {
-      const intents = await freshTabs();
-      // The sidebar keeps showing the last answer when Duet doesn't give one; a command must not act on it.
-      if (state.stale !== null) {
-        throw new PluginCliError(`Duet didn't confirm the workspace tabs: ${state.stale}`, {
-          code: "duet_unavailable", hint: "Try again in a moment. Report it to the user if it keeps failing.",
-        });
-      }
-      return intents;
-    },
+    tabs: confirmedTabs,
     callerTab: async (threadId, intents, signal) =>
       (await resolveCallerTab(bb.sdk, intents, threadId, false, signal)).tab,
     async setOpen(ticket, page, open) {
@@ -656,7 +667,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(rpcContract, {
     async listAgents(input) {
       return explained((async () => {
-        const agents = await listAgents(backendUrl(), input?.tab);
+        const agents = await offeredAgents(input);
         return agents.map(({ name, icon, group }) => ({ name, icon, ...(group ? { group } : {}) }));
       })());
     },
@@ -664,7 +675,7 @@ export default async function plugin(bb: BbPluginApi) {
     async agentPortraits(input) {
       return explained((async () => {
         const url = backendUrl();
-        const agents = await listAgents(url, input?.tab);
+        const agents = await offeredAgents(input);
         const candidates = agents.flatMap(({ name, source }) =>
           source ? portraitCandidates(source).map(address => ({ name, address })) : []);
         const found = await locatePaths(url, candidates.map(c => c.address));
@@ -676,12 +687,15 @@ export default async function plugin(bb: BbPluginApi) {
         return Object.fromEntries(portraits);
       })());
     },
-    async prepareAgent({ name, tab, providerId }) {
-      const { intents } = await state.refresh();
-      return explained((async () => {
-        tabForTicket(intents, tab);
-        return prepareAgent(name, tab, providerId);
-      })());
+    async startThread(request) {
+      try {
+        return { threadId: await startThread(request) };
+      } catch (error) {
+        return {
+          error: error instanceof Error ? error.message : String(error),
+          unconfirmed: error instanceof PluginCliError && error.code === "spawn_unconfirmed",
+        };
+      }
     },
     async alphaTarget({ address }) {
       const link = parseAlphaLink(address);
@@ -843,9 +857,9 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await explained(openTicket(request, {
         backendUrl: backendUrl(), createSection: sections.create, known: state.known,
       }));
-      if (result.created) {
+      if (result.created && result.named) {
         const { number } = result.ticket;
-        const launch = startManager(number, "prompt" in request ? request.prompt : undefined);
+        const launch = startManager(number);
         managers.set(number, launch);
         launch.catch((error: unknown) =>
           bb.log.warn(`The manager of ${number} didn't start: ${error instanceof Error ? error.message : error}`));

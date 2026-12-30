@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { OpenRequest } from "./open-ticket";
-import type { OpenableTab, OpenPage } from "./tabs";
+import type { IntentTab, OpenableTab, OpenPage } from "./tabs";
 import type { Selection } from "./window-tabs";
 
 // What this window has selected, for the parts of the plugin outside the bar.
@@ -10,14 +10,17 @@ interface WindowTab {
   tab: OpenableTab | null;
   /** The selected tab has no ticket yet and shows the navigator. */
   isNew: boolean;
+  /** Every tab, in Duet's order. */
+  tabs: readonly IntentTab[];
   duetReady: boolean;
 }
 
-let current: WindowTab = { selection: null, tab: null, isNew: false, duetReady: false };
+let current: WindowTab = { selection: null, tab: null, isNew: false, tabs: [], duetReady: false };
 const listeners = new Set<() => void>();
 
-const shown = ({ selection, tab, duetReady }: WindowTab) =>
-  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.name, tab.emoji, tab.color, tab.open, tab.errors]]);
+const shown = ({ selection, tab, tabs, duetReady }: WindowTab) =>
+  JSON.stringify([selection, duetReady, tab && [tab.id, tab.sectionId, tab.name, tab.emoji, tab.color, tab.open, tab.errors],
+    tabs.map(({ id, place, color, projects }) => [id, place, color, projects])]);
 
 export function publishWindowTab(next: WindowTab) {
   const same = shown(current) === shown(next);
@@ -38,6 +41,10 @@ function subscribe(listener: () => void) {
 
 export function useActiveIntent(): OpenableTab | null {
   return useSyncExternalStore(subscribe, () => current.tab, () => null);
+}
+
+export function useWindowTabs(): readonly IntentTab[] {
+  return useSyncExternalStore(subscribe, () => current.tabs, () => current.tabs);
 }
 
 export function useDuetReady(): boolean {
@@ -66,10 +73,18 @@ export function registerOpenPagesTaker(take: (ticket: string, open: readonly Ope
 
 export const showOpenPages = (ticket: string, open: readonly OpenPage[]): void => openPagesTaker?.(ticket, open);
 
-// The bar owns the selection. Other parts ask it to open a ticket.
-let opener: ((request: OpenRequest) => Promise<void>) | null = null;
+/** A ticket whose tab has opened. */
+export interface OpenedTicket {
+  /** Go to a thread that has started in it, if the person is still where the ticket's tab opened. */
+  showThread: (threadId: string) => void;
+}
+/** `numbered` is called as soon as the ticket is known to exist, before its tab opens, and also when it doesn't. */
+type TicketOpener = (request: OpenRequest, numbered?: (ticket: string) => void) => Promise<OpenedTicket>;
 
-export function registerTicketOpener(open: (request: OpenRequest) => Promise<void>) {
+// The bar owns the selection. Other parts ask it to open a ticket.
+let opener: TicketOpener | null = null;
+
+export function registerTicketOpener(open: TicketOpener) {
   opener = open;
   return () => {
     if (opener === open) opener = null;
@@ -89,6 +104,6 @@ export function registerFormOpener(open: () => boolean) {
 /** Show the new thread form of the tab on screen. False without a tab of a ticket. */
 export const askForNewThread = (): boolean => formOpener?.() ?? false;
 
-export function openTicketInTab(request: OpenRequest): Promise<void> {
-  return opener ? opener(request) : Promise.reject(new Error("The tab bar isn't ready yet."));
-}
+export const openTicketInTab: TicketOpener = (request, numbered) => {
+  return opener ? opener(request, numbered) : Promise.reject(new Error("The tab bar isn't ready yet."));
+};

@@ -1,6 +1,9 @@
 // What Duet tells the navigator, and what the tree makes of it. Duet decides what
 // can be done with a workspace; the navigator only offers it.
 
+import { condense, type Condensed } from "./condensed-tree.ts";
+import type { IntentTab } from "./tabs.ts";
+
 export interface NavigatorWorkspace {
   id: string;
   name: string;
@@ -10,6 +13,8 @@ export interface NavigatorWorkspace {
   /** The project's own code, `inherit`, or null when it has no tickets. */
   ticket_code: string | null;
   manifest_error: string | null;
+  /** The project over all the others, such as the place to come to with anything. */
+  meta?: boolean;
 }
 
 export interface BoardTicket {
@@ -92,12 +97,12 @@ export function filterTree(nodes: readonly TreeNode[], query: string): TreeNode[
   });
 }
 
-/** The IDs on the way to a workspace, itself included; empty when it isn't in the tree. */
+/** The names on the way to a workspace, itself included; empty when it isn't in the tree. */
 export function pathTo(nodes: readonly TreeNode[], name: string): string[] {
   for (const { workspace, children } of nodes) {
-    if (workspace.name === name) return [workspace.id];
+    if (workspace.name === name) return [name];
     const rest = pathTo(children, name);
-    if (rest.length) return [workspace.id, ...rest];
+    if (rest.length) return [workspace.name, ...rest];
   }
   return [];
 }
@@ -148,4 +153,104 @@ export function codeProblem(code: string, workspaces: readonly NavigatorWorkspac
   if (RESERVED_CODES.has(code)) return `Windows can't create a folder named ${code}`;
   const owner = workspaces.find((workspace) => workspace.ticket_code === code);
   return owner ? `${code} is taken by ${owner.name}` : null;
+}
+
+// === The open branches ===
+
+/** The names of one open root and of what is open under it. Not IDs: every scan gives new ones. */
+export type OpenBranches = readonly string[];
+
+/** Every branch of a node, itself included. */
+export const branchesOf = (node: TreeNode): string[] =>
+  node.children.length ? [node.workspace.name, ...node.children.flatMap(branchesOf)] : [];
+
+/** Opening a root closes the others, and closing the open one forgets what was open in it. */
+export function setBranch(tree: readonly TreeNode[], open: OpenBranches, name: string, on: boolean): OpenBranches {
+  if (tree.some(({ workspace }) => workspace.name === name)) return open.includes(name) === on ? open : on ? [name] : [];
+  const rest = open.filter((other) => other !== name);
+  return on ? [...rest, name] : rest;
+}
+
+/** Open the way to a project and the project itself; what else is open in the same root stays. */
+export function revealProject(tree: readonly TreeNode[], open: OpenBranches, name: string): OpenBranches {
+  const way = pathTo(tree, name);
+  if (!way.length) return open;
+  return [...new Set([...(open.includes(way[0]) ? open : []), ...way])];
+}
+
+// === The home page ===
+
+/** A business and the desks of it that were opened. */
+export interface HomeTile { node: TreeNode; desks: TreeNode[] }
+/**
+ * Businesses that stand together. `path` names the projects that hold them, from the nearest one
+ * with a tile of its own or, without such, from the outermost. Empty for a business nobody holds.
+ */
+export interface HomeRun { path: TreeNode[]; tiles: HomeTile[] }
+/** An enterprise. Without runs only itself and its desks were opened. */
+export interface HomeCard extends HomeTile { opened: boolean; runs: HomeRun[] }
+/** The project over all enterprises has a place of its own and no card. */
+export interface HomePage { meta: HomeCard | null; cards: HomeCard[] }
+
+export const HOME_CARDS_LIMIT = 7;
+const HOME_DAYS = 30;
+
+/**
+ * The projects opened lately: those of the tickets on the bar, of those paused within the last days
+ * and of the pinned ones. A ticket opens the project it is in and all it was added to. Time decides
+ * only what is here. Everything stands as in the tree, so it keeps its place from day to day.
+ *
+ * What a project is decides how it looks, wherever it stands. A desk keeps its tickets in the
+ * business over it and holds nothing: it is a line under that business. Any other project that was
+ * opened has a tile of its own. A project that wasn't is here only to name a group, see condense().
+ */
+export function homePage(tabs: readonly IntentTab[], tree: readonly TreeNode[], now: number, limit = HOME_CARDS_LIMIT): HomePage {
+  const since = now - HOME_DAYS * 24 * 60 * 60 * 1000;
+  // Latest first, for the limit: the bar in its order, then the Basket. When a pinned tab was last used nobody knows.
+  const recent = [
+    ...tabs.filter(({ place }) => place === "active"),
+    ...tabs.filter(({ place, paused }) => place === "basket" && paused !== null && Date.parse(paused) >= since),
+    ...tabs.filter(({ place }) => place === "pinned"),
+  ];
+  const names = [...new Set(recent.flatMap(({ projects }) => projects ?? []))];
+
+  const isDesk = ({ code, children }: TreeNode) => code?.inherited === true && !children.length;
+  const opened = new Set<TreeNode>();
+  const desks = new Map<TreeNode, TreeNode[]>();
+  /** `owner` is the nearest business above with tickets, however far. A desk was opened with it. */
+  const mark = (node: TreeNode, owner: TreeNode | undefined) => {
+    const desk = isDesk(node) && owner;
+    if (names.includes(node.workspace.name)) {
+      opened.add(desk || node);
+      if (desk) desks.set(desk, [...(desks.get(desk) ?? []), node]);
+    }
+    for (const child of node.children) mark(child, node.code && !node.code.inherited ? node : owner);
+  };
+  for (const root of tree) mark(root, undefined);
+  const tile = (node: TreeNode): HomeTile => ({ node, desks: desks.get(node) ?? [] });
+
+  /** One branch makes no group: it stands next to the business it is in. */
+  const abreast = (branch: Condensed<TreeNode>): Condensed<TreeNode>[] =>
+    branch.children.length === 1 ? [{ ...branch, children: [] }, ...abreast(branch.children[0])] : [branch];
+  /** The businesses one project holds, then the groups in it. A business with a group is a tile here and names the group. */
+  const held = (path: TreeNode[], branches: readonly Condensed<TreeNode>[]): HomeRun[] => {
+    const here = branches.flatMap(abreast);
+    const tiles = here.filter(({ destination }) => destination).map(({ node }) => tile(node));
+    return [
+      ...(tiles.length ? [{ path, tiles }] : []),
+      ...here.flatMap(({ node, destination, children }) => (children.length ? held(destination ? [node] : [...path, node], children) : [])),
+    ];
+  };
+  const card = (root: TreeNode): HomeCard => ({
+    ...tile(root), opened: opened.has(root),
+    // Branch by branch, so that a group stands next to the business it is of.
+    runs: condense(root.children, ({ children }) => children, (node) => opened.has(node)).flatMap((branch) => held([], [branch])),
+  });
+  const meta = tree.find(({ workspace }) => workspace.meta);
+  const rootOf = (name: string) => tree.find((root) => root !== meta && pathTo([root], name).length);
+  const latest = new Set([...new Set(names.flatMap((name) => rootOf(name) ?? []))].slice(0, limit));
+  return {
+    meta: meta ? card(meta) : null,
+    cards: tree.filter((root) => latest.has(root)).map(card),
+  };
 }

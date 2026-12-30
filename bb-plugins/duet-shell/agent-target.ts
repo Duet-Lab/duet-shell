@@ -46,7 +46,17 @@ async function resolveAgentPath(rawPath: string): Promise<string> {
   }
 }
 
-async function registeredAgents(backendUrl: string, tab?: string): Promise<DuetAgentRow[]> {
+/** Whose agents to list: those of a ticket, or those a new ticket of a project will have. */
+export type AgentSource = { tab: string } | { project: string };
+
+async function registeredAgents(backendUrl: string, source?: AgentSource): Promise<DuetAgentRow[]> {
+  if (source && "project" in source) {
+    // Duet refuses with a reason the person can act on.
+    const { agents } = await callDuet<{ agents: DuetAgentRow[] }>(
+      backendUrl, `/agents?project=${encodeURIComponent(source.project)}`, { timeoutMs: 10_000 });
+    return agents;
+  }
+  const tab = source?.tab;
   const query = tab ? `?ticket=${encodeURIComponent(tab)}` : "";
   const response = await fetch(backendUrl + "/agents" + query, { signal: AbortSignal.timeout(10000) });
   if (!response.ok) refuse(`Cannot list Duet agents (HTTP ${response.status}).`);
@@ -56,8 +66,8 @@ async function registeredAgents(backendUrl: string, tab?: string): Promise<DuetA
 }
 
 /** The agents the new-thread form offers, in the order Duet gives them; without a rank, by name. */
-export async function listAgents(backendUrl: string, tab?: string): Promise<ListedAgent[]> {
-  const rows = await registeredAgents(backendUrl, tab);
+export async function listAgents(backendUrl: string, source?: AgentSource): Promise<ListedAgent[]> {
+  const rows = await registeredAgents(backendUrl, source);
   const place = (row: DuetAgentRow) => typeof row.rank === "number" ? row.rank : Number.POSITIVE_INFINITY;
   return rows
     .filter((row) => Boolean(row?.name) && Boolean(row?.path) && isAbsolute(row.path) && row.visible !== false && !row.retired)

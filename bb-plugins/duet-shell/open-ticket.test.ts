@@ -1,6 +1,6 @@
 import { deepStrictEqual, equal, match, rejects } from "node:assert/strict";
 import test from "node:test";
-import { firstMessage, MANAGER, openTicket, type OpenRequest } from "./open-ticket.ts";
+import { openTicket, type OpenRequest } from "./open-ticket.ts";
 import { toIntentTab, type DuetTab } from "./tabs.ts";
 
 const tab = (ticket: string): DuetTab => ({
@@ -11,7 +11,7 @@ const tab = (ticket: string): DuetTab => ({
 function fixture() {
   const calls: string[] = [];
   const bodies: { instead?: string }[] = [];
-  const state = { tab: null as DuetTab | null, lose: "" as "" | "open" | "create" | "cut", lostWrites: true, section: true };
+  const state = { name: "Garden" as string | null, tab: null as DuetTab | null, lose: "" as "" | "open" | "create" | "cut", lostWrites: true, section: true };
   const run = (request: OpenRequest) => openTicket(request, {
     backendUrl: "http://duet",
     createSection: async (ticket, name) => {
@@ -27,7 +27,7 @@ function fixture() {
       if (path === "/navigator/open") {
         if (state.lose === "open") throw new Error("lost");
         if (state.lose === "cut") return new Response('{"ticket": {"num');
-        return Response.json({ ticket: { number: "LAB001", name: "Garden" }, tab: state.tab, errors: [] });
+        return Response.json({ ticket: { number: "LAB001", name: state.name }, tab: state.tab, errors: [] });
       }
       const created = state.tab === null;
       if (state.lose !== "create" || state.lostWrites) state.tab ??= tab(JSON.parse(body).ticket);
@@ -48,19 +48,19 @@ test("a ticket without a tab gets a section, then the tab", async () => {
 test("the New intent tab is named in every request, so that the ticket takes its place", async () => {
   const { bodies, state, run } = fixture();
   state.lose = "create";
-  await run({ workspace: "Lab", prompt: "Let's plant a garden", instead: "new-1" });
+  await run({ workspace: "Lab", new: true, instead: "new-1" });
   deepStrictEqual(bodies.map(({ instead }) => instead), ["new-1", "new-1", "new-1"]);
 });
 
-test("the first prompt goes to the manager, and Duet gets a ticket without a name", async () => {
-  const { bodies, run } = fixture();
-  const prompt = "I'd like a garden.\n\nMaybe with a pond?";
-  await run({ workspace: "Lab", prompt });
-  await run({ existing: "LAB001", prompt });
+test("a ticket that has only a number says so, whoever opens it: no manager greets there", async () => {
+  const { bodies, state, run } = fixture();
+  state.name = null;
+  const made = await run({ workspace: "Lab", new: true });
   deepStrictEqual(bodies[0], { workspace: "Lab", new: "" });
-  deepStrictEqual(bodies.filter((body) => "prompt" in body), []);
-  equal(firstMessage(prompt).endsWith(`\n\n${prompt}`), true);
-  equal(firstMessage(), MANAGER.message);
+  deepStrictEqual([made.created, made.named, made.ticket], [true, false, { number: "LAB001", name: "LAB001" }]);
+  equal((await run({ existing: "LAB001" })).named, false);
+  state.name = "Garden";
+  equal((await run({ existing: "LAB001" })).named, true);
 });
 
 test("a ticket with a tab makes nothing new", async () => {
@@ -92,7 +92,7 @@ test("an unconfirmed new ticket is never asked for twice", async () => {
   for (const lose of ["open", "cut"] as const) {
     const { state, run, calls } = fixture();
     state.lose = lose;
-    await rejects(run({ workspace: "Lab", prompt: "Let's plant a garden" }), /Check whether it is in the list/);
+    await rejects(run({ workspace: "Lab", new: true }), /Check whether it is in the list/);
     deepStrictEqual(calls, ["/navigator/open"]);
   }
 });
@@ -100,7 +100,7 @@ test("an unconfirmed new ticket is never asked for twice", async () => {
 test("once the ticket has a number, a failure names it instead of inviting to create it again", async () => {
   const { state, run } = fixture();
   state.section = false;
-  deepStrictEqual(await run({ workspace: "Lab", prompt: "Let's plant a garden" }), {
-    ticket: { number: "LAB001", name: "Garden" }, tab: null, created: false, errors: [], failure: "BB is busy",
+  deepStrictEqual(await run({ workspace: "Lab", new: true }), {
+    ticket: { number: "LAB001", name: "Garden" }, named: true, tab: null, created: false, errors: [], failure: "BB is busy",
   });
 });

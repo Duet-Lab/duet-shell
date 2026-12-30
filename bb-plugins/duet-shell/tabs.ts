@@ -41,6 +41,8 @@ export interface DuetTab {
   page: SavedPage | null;
   /** Missing in an answer of a Duet that doesn't keep pages open yet. */
   open?: OpenPage[];
+  /** The projects of its ticket, the owner last. Missing in an answer of a Duet that doesn't name them yet. */
+  projects?: string[];
   errors: string[];
 }
 
@@ -49,6 +51,10 @@ export interface IntentTab {
   id: string;
   /** A tab without a ticket yet: the navigator is in it, to choose one. */
   isNew?: true;
+  /** Its ticket is known to have only a number so far. Not set when Duet couldn't tell. */
+  unnamed?: true;
+  /** The projects of its ticket, the owner last. Missing when Duet is too old to name them. */
+  projects?: readonly string[];
   place: TabPlace;
   /** Null when the tab can't open; `errors` says why. */
   sectionId: string | null;
@@ -79,6 +85,9 @@ export function toIntentTab(tab: DuetTab): IntentTab {
   return {
     id,
     ...(tab.ticket === null ? { isNew: true } : {}),
+    // A ticket that can't be found has no name either, but no shelf as well.
+    ...(tab.ticket !== null && tab.name === null && tab.shelf !== null ? { unnamed: true } : {}),
+    ...(tab.projects ? { projects: tab.projects } : {}),
     place: tab.place,
     sectionId: tab.sectionId,
     name: tab.ticket === null ? NEW_INTENT.name : tab.name || id,

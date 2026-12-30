@@ -9,6 +9,14 @@ type Threads = Pick<
 
 const PAGE = 200;
 
+/** Whether a BB section has any thread at all, hidden and archived ones included. */
+export async function hasThreads(threads: Pick<Threads, "list">, sectionId: string): Promise<boolean> {
+  for (const archived of [false, true]) {
+    if ((await threads.list({ sectionId, archived, includeHidden: true, limit: 1 })).length) return true;
+  }
+  return false;
+}
+
 /**
  * Every thread keeps the ticket of the Intent Tab it was created in, as `tab` in
  * its plugin metadata. It is a record for finding threads later: the section

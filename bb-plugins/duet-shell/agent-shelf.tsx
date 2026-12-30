@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { AgentSource } from "./agent-target";
 import type { rpcContract } from "./server";
 import { PORTRAIT_GRID, paintCells, quantize, toneRamp } from "./portrait";
 import { captionOf } from "./agent-caption";
@@ -10,26 +11,28 @@ export const MANUAL = ":manual";
 type Agent = { name: string; icon: string; portrait?: string | null; group?: string };
 
 // Kept for the life of the window, so a form opened again shows its portraits at once.
-const portraitsByTab = new Map<string, Record<string, string>>();
+const portraitsBySource = new Map<string, Record<string, string>>();
 // Brightness cells per picture or icon: the tab's tone is applied on top, so a new tone costs nothing.
 const cellsBySource = new Map<string, number[]>();
 /** How long the shelf waits for the portraits before it settles for the icons. */
 const PORTRAIT_WAIT_MS = 2500;
 
-/** The agents this ticket offers, as the draft knows them. */
+/** The agents this ticket or project offers, as the form knows them. */
 export type Offer =
   | { state: "loading" }
   | { state: "ready"; agents: { name: string; icon: string; group?: string }[] }
   | { state: "error"; message: string };
 
 type Props = {
-  tab: string;
+  source: AgentSource;
   /** The tab's hue: portraits and the selection take its tones. */
   color: string | null;
   offer: Offer;
   reloadList: () => void;
   name: string;
   choose: (name: string) => void;
+  /** Whether BB's own controls can be used instead of an agent. */
+  manual: boolean;
   notice: string;
   /** Why the last send could not start the agent; sending again tries again. */
   error: string;
@@ -170,22 +173,25 @@ const css = `
 [data-duet-shelf] .das-alert { font-size: 13px; padding: 8px 2px 0; color: var(--destructive-text, #dc2626); white-space: pre-wrap; }
 `;
 
-export function AgentShelf({ tab, color, offer, reloadList, name, choose, notice, error }: Props) {
+export function AgentShelf({ source, color, offer, reloadList, name, choose, manual, notice, error }: Props) {
+  const ofTicket = "tab" in source;
+  const place = ofTicket ? source.tab : source.project;
+  const sourceKey = `${ofTicket ? "tab" : "project"} ${place}`;
   const rpc = useRpc<typeof rpcContract>();
   // Pictures come after the list, so an agent can be chosen at once. Until they come, the circles
   // stay empty; when they are late or fail, the icons take their place.
-  const [portraits, setPortraits] = useState<Record<string, string> | null>(() => portraitsByTab.get(tab) ?? null);
+  const [portraits, setPortraits] = useState<Record<string, string> | null>(() => portraitsBySource.get(sourceKey) ?? null);
   useEffect(() => {
     if (offer.state !== "ready") return;
     let live = true;
-    setPortraits(portraitsByTab.get(tab) ?? null);
+    setPortraits(portraitsBySource.get(sourceKey) ?? null);
     const late = setTimeout(() => { if (live) setPortraits(known => known ?? {}); }, PORTRAIT_WAIT_MS);
-    rpc.call("agentPortraits", { tab }).then(
-      found => { portraitsByTab.set(tab, found); if (live) setPortraits(found); },
+    rpc.call("agentPortraits", ofTicket ? { tab: place } : { project: place }).then(
+      found => { portraitsBySource.set(sourceKey, found); if (live) setPortraits(found); },
       () => { if (live) setPortraits(known => known ?? {}); },
     );
     return () => { live = false; clearTimeout(late); };
-  }, [rpc, tab, offer]);
+  }, [rpc, sourceKey, offer]);
   const tiles: Agent[] = offer.state === "ready"
     ? offer.agents.map(agent => ({
       ...agent,
@@ -218,9 +224,9 @@ export function AgentShelf({ tab, color, offer, reloadList, name, choose, notice
       <style>{css}</style>
       <div className="das-head">
         <h3 className="das-title">Agent</h3>
-        <button type="button" className="das-manual" aria-pressed={name === MANUAL}
+        {manual && <button type="button" className="das-manual" aria-pressed={name === MANUAL}
           title="Choose the project and environment with BB's own controls"
-          onClick={() => choose(MANUAL)}>BB controls</button>
+          onClick={() => choose(MANUAL)}>BB controls</button>}
       </div>
       <div role="radiogroup" aria-label="Agent" onKeyDown={move}>
         {groups.map(group => (
@@ -241,7 +247,7 @@ export function AgentShelf({ tab, color, offer, reloadList, name, choose, notice
       </div>
       {offer.state === "loading" && <p role="status" className="das-status">Loading agents…</p>}
       {offer.state === "ready" && !tiles.length && (
-        <p className="das-status">This ticket offers no agents. A project offers them in <code>agents</code> of its <code>context.json</code>; meanwhile, use BB controls.</p>
+        <p className="das-status">{ofTicket ? "This ticket" : place} offers no agents. A project offers them in <code>agents</code> of its <code>context.json</code>{manual ? "; meanwhile, use BB controls" : ""}.</p>
       )}
       {offer.state === "error" && <>
         <p role="alert" className="das-alert">{offer.message}</p>

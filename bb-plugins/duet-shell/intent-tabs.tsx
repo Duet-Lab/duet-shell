@@ -11,17 +11,17 @@ import {
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { publishWindowTab, registerFormOpener, registerOpenPagesTaker, registerTicketOpener, TicketNotShownError } from "./active-intent";
+import { publishWindowTab, registerFormOpener, registerOpenPagesTaker, registerTicketOpener, TicketNotShownError, type OpenedTicket } from "./active-intent";
 import {
   createPageSaver, currentPage, inSection, intentSubPath, openNewThread, toSavedPage,
   type Page,
 } from "./intent-pages";
 import { desktopPlatform, intentTabCommandIds, watchIntentModifier, type IntentModifier } from "./intent-tab-commands";
 import { navigatorSubPath } from "./navigator-api";
-import { keepPrompt } from "./intent-composer";
 import { chosenWorkspace, forgetNavigatorTab } from "./navigator-store";
 import { bindNewThread } from "./new-thread-entry";
-import type { OpenRequest } from "./open-ticket";
+import { isNewTicket, type OpenRequest } from "./open-ticket";
+import { drafts } from "./ticket-drafts";
 import { ActiveRow, Basket, Pins, PlusButton, type BarActions } from "./tab-bar";
 import { classicPaint, readAppearance, paintFor, type Appearance } from "./wardrobe";
 import { Wardrobe } from "./wardrobe-menu";
@@ -242,6 +242,7 @@ function IntentTabsBar() {
     for (const { id, isNew } of before?.intents ?? []) {
       if (isNew && !next.intents.some((tab) => tab.id === id)) forgetNavigatorTab(id);
     }
+    drafts.keepTabs(next.intents.flatMap(({ id, isNew }) => isNew ? id : []));
     for (const { id, place } of next.intents) {
       if (place !== "basket") continue;
       intentPages.forget(id);
@@ -320,8 +321,8 @@ function IntentTabsBar() {
   }, [guest, platform, modifier, bindings]);
 
   useLayoutEffect(() => {
-    publishWindowTab({ selection, tab: activeTab, isNew, duetReady: status?.state === "ready" });
-  }, [selection, activeTab, isNew, status]);
+    publishWindowTab({ selection, tab: activeTab, isNew, tabs, duetReady: status?.state === "ready" });
+  }, [selection, activeTab, isNew, tabs, status]);
 
   const activeId = activeTab?.id ?? null;
   const ready = snapshot !== null && !unavailable;
@@ -441,6 +442,8 @@ function IntentTabsBar() {
     const next = restored?.page;
     landed.current = { tab: tab.id, empty: !next };
     if (!next) {
+      // The window comes to the form by itself: that isn't the person's move.
+      expected.current = { route: `${tab.id} form`, from: "fallback" };
       // The forms of all tabs have one address: coming from another form, the window is already there.
       if (isOurPage("new-thread")) arrival.current = window.location.pathname;
       return openNewThread(navigate, tab);
@@ -551,17 +554,16 @@ function IntentTabsBar() {
    * elsewhere. With `stay` the thread on screen is kept: it is why the tab comes back.
    * A ticket chosen in a New intent tab is opened in its place, so whoever is still in that tab goes along.
    */
-  const open = useCallback(async (request: OpenRequest, stay = false) => {
-    const prompt = "prompt" in request ? request.prompt : undefined;
+  const open = useCallback(async (
+    request: OpenRequest, { stay = false, numbered }: { stay?: boolean; numbered?: (ticket: string) => void } = {},
+  ): Promise<OpenedTicket> => {
     const awaitManager = (tab: OpenableTab, still: boolean) => {
       const opened = choice.current;
       rpc.call("managerThread", { ticket: tab.id }).then(
-        ({ threadId: id }) => { if (id && still) setManager({ tab, id, opened }); },
-        (error: unknown) => {
-          if (prompt) keepPrompt(tab.id, prompt);
-          showErrorToast({ error, fallbackMessage: `The manager of ${tab.name} didn't start. ${prompt
-            ? "What you wrote is in the New thread form of its tab." : "Check the thread list before you start one."}` });
-        },
+        ({ threadId: id }) => { if (id && still) setArriving({ tab, id, opened }); },
+        (error: unknown) => showErrorToast({
+          error, fallbackMessage: `The manager of ${tab.name} didn't start. Check the thread list before you start one.`,
+        }),
       );
     };
     const mine = ++choice.current;
@@ -579,17 +581,19 @@ function IntentTabsBar() {
       turning.current.delete(instead);
       const now = latest.current.snapshot;
       const gone = now && !now.intents.some(({ id }) => id === instead);
-      const heir = gone && now.intents.find((row) => canSelect(row) && ("existing" in request
+      // A new ticket is never guessed: words sent to a wrong one can't be taken back.
+      const heir = gone && !isNewTicket(request) && now.intents.find((row) => canSelect(row) && ("existing" in request
         ? row.id === request.existing : row.place === "active" && !before.some(({ id, place }) => id === row.id && place !== "basket")));
       const still = latest.current.selected === instead;
       if (heir && still) choose(heir.id);
       if (now) accept(now);
       if (heir && isOpenable(heir)) awaitManager(heir, still);
-      if (heir) return;
+      if (heir) return { showThread: () => {} };
       throw error;
     }
     if (instead) turning.current.delete(instead);
-    const { ticket, tab, failure, created, errors, snapshot: next } = answer;
+    const { ticket, named, tab, failure, created, errors, snapshot: next } = answer;
+    numbered?.(ticket.number);
     change.current += 1;
     if (!tab || !isOpenable(tab)) {
       accept(next);
@@ -608,25 +612,29 @@ function IntentTabsBar() {
     // After the choice: the New intent tab that was selected isn't in this list anymore.
     accept(next);
     for (const error of errors) showErrorToast({ error: new Error(error), fallbackMessage: "An agent could not be updated." });
-    if (created) awaitManager(tab, Boolean(still));
+    if (created && named) awaitManager(tab, Boolean(still));
+    const opened = choice.current;
+    return { showThread: (id) => { if (still) setArriving({ tab, id, opened }); } };
   }, [rpc, accept, choose, leave, loadTabs, saver]);
 
-  // The manager opens only where the window came to an empty form: not over a restored page,
-  // and not after the person went on. Its thread can be there before that form.
-  const [manager, setManager] = useState<{ tab: OpenableTab; id: string; opened: number } | null>(null);
+  // A thread that has started in a tab just opened: its manager's, or the first of a new ticket. It
+  // opens only where the window came to an empty form: not over a restored page, and not after the
+  // person went on. The thread can be there before that form.
+  const [arriving, setArriving] = useState<{ tab: OpenableTab; id: string; opened: number } | null>(null);
   useEffect(() => {
-    if (!manager) return;
-    const there = landed.current?.tab === manager.tab.id ? landed.current : null;
-    const free = manager.opened === choice.current && !live.current.page && there?.empty !== false;
+    if (!arriving) return;
+    const there = landed.current?.tab === arriving.tab.id ? landed.current : null;
+    const { page: shown } = live.current;
+    const free = arriving.opened === choice.current && (!shown || shown.kind === "form") && there?.empty !== false;
     if (free && !(there && isOurPage("new-thread"))) return;
-    setManager(null);
-    if (free) goTo(manager.tab, { kind: "thread", id: manager.id }, "fallback");
-  }, [manager, panel, threadId, route, goTo]);
+    setArriving(null);
+    if (free) goTo(arriving.tab, { kind: "thread", id: arriving.id }, "fallback");
+  }, [arriving, panel, threadId, route, goTo]);
 
-  useEffect(() => registerTicketOpener(open), [open]);
+  useEffect(() => registerTicketOpener((request, numbered) => open(request, { numbered })), [open]);
 
   const bringBack = useCallback((tab: IntentTab, stay = false) => {
-    open({ existing: tab.id }, stay).catch((error: unknown) =>
+    open({ existing: tab.id }, { stay }).catch((error: unknown) =>
       showErrorToast({ error, fallbackMessage: `${tab.name} stays in the Basket.` }));
   }, [open]);
 

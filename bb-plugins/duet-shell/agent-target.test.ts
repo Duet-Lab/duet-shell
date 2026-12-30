@@ -99,7 +99,7 @@ test("listAgents filters hidden and retired agents and passes ticket scope while
     { name: "Editor", icon: "✍️" },
     { name: "Genesis", icon: "🌱" },
   ]);
-  deepStrictEqual(await listAgents(url, "MC001"), [
+  deepStrictEqual(await listAgents(url, { tab: "MC001" }), [
     { name: "Genesis", icon: "🌱" },
   ]);
   equal((await agentByName(url, "Editor")).path, await realpath(realDir));
@@ -149,7 +149,7 @@ test("listAgents keeps Duet's rank, puts unranked agents after it by name, and p
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   t.after(() => server.close());
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  deepStrictEqual(await listAgents(url, "DUE117"), [
+  deepStrictEqual(await listAgents(url, { tab: "DUE117" }), [
     { name: "ChiefEngineer", icon: "c" },
     { name: "Genesis", icon: "g", source: "@Root/instructions/genesis/agents/Genesis.md", group: "Root" },
     { name: "Alpha", icon: "a" },

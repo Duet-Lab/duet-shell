@@ -2,7 +2,7 @@ import { deepStrictEqual, equal } from "node:assert/strict";
 import test from "node:test";
 import type { IntentTab } from "./tabs.ts";
 import type { ThreadRow } from "./thread-section.ts";
-import { threadTickets } from "./thread-ticket.ts";
+import { hasThreads, threadTickets } from "./thread-ticket.ts";
 
 type Row = ThreadRow & { archived?: boolean };
 
@@ -64,4 +64,12 @@ test("missed threads are filled in, archived ones and later pages included", asy
   equal(metadata.archived.tab, "LABX02");
   equal(metadata.other, undefined);
   equal(await tickets.fill(), 0);
+});
+
+test("an archived or a hidden thread is a thread too", async () => {
+  const rows = [row("old", "sun", { archived: true })];
+  const list = async (f: { sectionId: string; archived: boolean; includeHidden?: boolean }) =>
+    f.includeHidden ? rows.filter((r) => r.sectionId === f.sectionId && Boolean(r.archived) === f.archived) : [];
+  equal(await hasThreads({ list } as never, "sun"), true);
+  equal(await hasThreads({ list } as never, "moon"), false);
 });

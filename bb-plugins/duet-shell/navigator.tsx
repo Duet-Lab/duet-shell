@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
-  experimental_Icon as Icon, experimental_VoiceInputTextarea as VoiceInputTextarea, useBbNavigate, useRpc, type PluginNavPanelProps,
+  experimental_Icon as Icon, useBbNavigate, useRpc, type NewThreadRequest, type PluginNavPanelProps,
 } from "@get-bb/plugin-sdk/app";
-import { openTicketInTab, TicketNotShownError, useDuetReady } from "./active-intent";
+import { openTicketInTab, TicketNotShownError, useDuetReady, useWindowTabs, type OpenedTicket } from "./active-intent";
+import { setFirstLaunch } from "./first-launch";
 import {
-  buildTree, codeProblem, filterTree, findNode, navigatorPage, navigatorSubPath, pathTo, shelfRows,
-  type BoardTicket, type NavigatorBoard, type NavigatorWorkspace, type TreeNode,
+  branchesOf, buildTree, codeProblem, filterTree, findNode, navigatorPage, navigatorSubPath,
+  revealProject, setBranch, shelfRows, type BoardTicket, type NavigatorBoard, type NavigatorWorkspace, type OpenBranches, type TreeNode,
 } from "./navigator-api";
+import { NavigatorHome } from "./navigator-home";
 import {
   answeredOpenings, isOpening, updateNavigator, updateNavigatorTab, useNavigatorMemory, useNavigatorTab,
 } from "./navigator-store";
-import { isNewTicket, type OpenRequest } from "./open-ticket";
+import { MANAGER, type OpenRequest } from "./open-ticket";
 import type { rpcContract } from "./server";
+import { reasonOf as text, startThread, ThreadForm } from "./thread-form";
+import { drafts } from "./ticket-drafts";
 import { decodeSubPath } from "./workspace-viewers";
-
-const text = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Our server refuses with one of these codes. Any other failure leaves open what was done. */
 const isRefusal = (error: unknown) =>
@@ -84,76 +86,153 @@ function CodeTag({ code }: { code: TreeNode["code"] }) {
 
 // === The tree, in place of BB's thread list ===
 
+const treeCss = `
+[data-duet-navigator-tree] .dnt-fold { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows .2s ease, visibility .2s; }
+[data-duet-navigator-tree] .dnt-fold > * { overflow: hidden; min-height: 0; }
+[data-duet-navigator-tree] .dnt-fold[data-open] { grid-template-rows: 1fr; visibility: visible; }
+[data-duet-navigator-tree] .dnt-chevron { transition: transform .2s ease; }
+[data-duet-navigator-tree] [data-open] > .dnt-chevron { transform: rotate(90deg); }
+[data-duet-navigator-tree] .dnt-root { border: 1px solid transparent; border-radius: 12px; margin-bottom: 2px; transition: background .2s, border-color .2s, box-shadow .2s, margin .2s; }
+[data-duet-navigator-tree] .dnt-root > .dnt-row { min-height: 36px; border-radius: 11px; }
+[data-duet-navigator-tree] .dnt-root[data-card] { margin: 8px 0; background: var(--background); border-color: var(--border); box-shadow: 0 1px 3px rgb(0 0 0 / .06); }
+[data-duet-navigator-tree] .dnt-root[data-card] > .dnt-row { font-weight: 600; border-radius: 11px 11px 0 0; }
+[data-duet-navigator-tree] .dnt-card { padding: 4px 6px 6px; border-top: 1px solid var(--border); }
+@media (prefers-reduced-motion: reduce) { [data-duet-navigator-tree] * { transition: none !important; } }
+`;
+/** Longer than a branch takes to unfold: before that, its rows have no place to scroll to. */
+const UNFOLDED_MS = 260;
+
+function Chevron({ open, label, toggle }: { open: boolean; label: string; toggle: () => void }) {
+  return (
+    <button type="button" tabIndex={-1} aria-label={`${open ? "Close" : "Open"} ${label}`} onClick={toggle} data-open={open ? "" : undefined}
+      className="flex size-7 shrink-0 items-center justify-center text-muted-foreground">
+      <Icon name="ChevronRight" className="dnt-chevron size-3.5" aria-hidden="true" />
+    </button>
+  );
+}
+
+const Fold = ({ open, children }: { open: boolean; children: ReactNode }) =>
+  <div className="dnt-fold" data-open={open ? "" : undefined}><div>{children}</div></div>;
+
+const scrollToProject = (name: string) =>
+  document.querySelector(`[data-duet-navigator-tree] [role="tree"] [data-workspace="${CSS.escape(name)}"]`)
+    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+
+/** Go to a project and keep it in sight: open the way to it in the tree, close the rest, scroll to it. */
+function useShowInTree(tab: string, tree: readonly TreeNode[]) {
+  const navigate = useBbNavigate();
+  return (name: string, open: OpenBranches) => {
+    updateNavigatorTab(tab, () => ({ branches: revealProject(tree, open, name) }));
+    navigate.toPluginPanel("navigator", { subPath: navigatorSubPath(tab, name) });
+    window.setTimeout(() => scrollToProject(name), UNFOLDED_MS);
+  };
+}
+
 export function NavigatorTree({ subPath }: PluginNavPanelProps) {
   const navigate = useBbNavigate();
   const { tab, workspace: selected } = navigatorPage(decodeSubPath(subPath));
-  const { branches } = useNavigatorMemory();
-  const { query } = useNavigatorTab(tab);
+  const { query, branches } = useNavigatorTab(tab);
   const { workspaces, tree, error, load } = useWorkspaces();
   const shown = useMemo(() => filterTree(tree, query), [tree, query]);
-  // The way to the selected workspace is open even after a reload forgot the branches.
-  const way = useMemo(() => new Set(pathTo(tree, selected).slice(0, -1)), [tree, selected]);
+  // Nobody has touched the tree yet, or the window was reloaded: the way to the page is open.
+  const open = useMemo(() => branches ?? revealProject(tree, [], selected), [branches, tree, selected]);
+  // A search opens all it finds. What was open waits until it is over.
   const searching = query.trim() !== "";
-  const isOpen = (id: string, depth: number) => searching || (branches[id] ?? (way.has(id) || depth === 0));
-  const toggle = (id: string, open: boolean) =>
-    updateNavigator((memory) => ({ branches: { ...memory.branches, [id]: open } }));
+  // The whole tree comes back around the project chosen in the search.
+  const searched = useRef(false);
+  useEffect(() => {
+    if (searched.current && !searching && selected) {
+      const timer = window.setTimeout(() => scrollToProject(selected), UNFOLDED_MS);
+      searched.current = false;
+      return () => window.clearTimeout(timer);
+    }
+    searched.current = searching;
+  }, [searching, selected]);
+  const setOpen = (next: OpenBranches) => { if (!searching) updateNavigatorTab(tab, () => ({ branches: next })); };
+  const go = (name: string) => navigate.toPluginPanel("navigator", { subPath: navigatorSubPath(tab, name) });
 
-  const row = ({ workspace, children, code }: TreeNode, depth: number) => {
-    const open = children.length > 0 && isOpen(workspace.id, depth);
-    const isSelected = workspace.name === selected;
+  const showInTree = useShowInTree(tab, tree);
+
+  const row = (node: TreeNode, depth: number) => {
+    const { workspace, code, children } = node;
+    const { name } = workspace;
+    const root = depth === 0;
+    const isOpen = children.length > 0 && (searching || open.includes(name));
+    const toggle = (on: boolean) => setOpen(setBranch(tree, open, name, on));
+    const rows = <ul role="group" className={root ? "dnt-card" : "pl-3"}>{children.map((child) => row(child, depth + 1))}</ul>;
+    const tools = root && isOpen && !searching && children.some((child) => child.children.length) ? (
+      <span className="mr-1.5 flex shrink-0 text-muted-foreground">
+        <FoldButton sign="−" label={`Collapse everything in ${name}`} press={() => setOpen([name])} />
+        <FoldButton sign="+" label={`Expand everything in ${name}`} press={() => setOpen(branchesOf(node))} />
+      </span>
+    ) : null;
     return (
-      <li key={workspace.id} role="treeitem" aria-expanded={children.length ? open : undefined} aria-selected={isSelected}>
-        <div style={{ paddingLeft: depth * 14 }}
-          className={`flex min-h-8 items-center rounded-md pr-2 text-sm ${isSelected ? "bg-sidebar-accent font-medium" : "hover:bg-sidebar-accent/60"}`}>
-          {children.length > 0 ? (
-            <button type="button" tabIndex={-1} aria-label={`${open ? "Close" : "Open"} ${workspace.name}`} onClick={() => toggle(workspace.id, !open)}
-              className="flex size-7 shrink-0 items-center justify-center text-muted-foreground">
-              <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-3.5" aria-hidden="true" />
-            </button>
-          ) : <span className="size-7 shrink-0" aria-hidden="true" />}
-          <button type="button" data-workspace={workspace.name} aria-current={isSelected ? "page" : undefined}
+      <li key={name} role="treeitem" aria-expanded={children.length ? isOpen : undefined} aria-selected={name === selected}
+        className={root ? "dnt-root" : undefined} data-card={root && isOpen ? "" : undefined}>
+        <div className={`dnt-row flex min-h-8 items-center rounded-md pr-2 text-sm ${name === selected ? "bg-sidebar-accent font-medium" : "hover:bg-sidebar-accent/60"}`}>
+          {children.length ? <Chevron open={isOpen} label={name} toggle={() => toggle(!isOpen)} />
+            : <span className="size-7 shrink-0" aria-hidden="true" />}
+          <button type="button" data-workspace={name} aria-current={name === selected ? "page" : undefined}
             title={workspace.manifest_error ?? workspace.description ?? undefined}
-            onClick={() => navigate.toPluginPanel("navigator", { subPath: navigatorSubPath(tab, workspace.name) })}
+            onClick={() => {
+              // Found by a search, it stays in sight once the search is over.
+              if (searching) return showInTree(name, open);
+              // The name of an enterprise also opens its card. Deeper, only the arrow opens and closes.
+              setOpen(root && children.length ? setBranch(tree, open, name, true) : open);
+              go(name);
+            }}
             onKeyDown={(event) => {
               if ((event.key !== "ArrowRight" && event.key !== "ArrowLeft") || !children.length) return;
               event.preventDefault();
-              toggle(workspace.id, event.key === "ArrowRight");
+              toggle(event.key === "ArrowRight");
             }}
             className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-left text-sidebar-foreground">
             <span aria-hidden="true">{workspace.icon}</span>
-            <span className="min-w-0 flex-1 truncate">{workspace.name}</span>
+            <span className="min-w-0 flex-1 truncate">{name}</span>
             {workspace.manifest_error ? <span role="img" aria-label={workspace.manifest_error} className="text-amber-500">⚠</span> : null}
-            <CodeTag code={code} />
           </button>
+          {tools}
+          <CodeTag code={code} />
         </div>
-        {open && <ul role="group">{children.map((child) => row(child, depth + 1))}</ul>}
+        {children.length ? <Fold open={isOpen}>{rows}</Fold> : null}
       </li>
     );
   };
 
   return (
     <nav aria-label="Projects" className="space-y-2 pt-1" data-duet-navigator-tree="">
+      <style>{treeCss}</style>
       <SearchField label="Find a project or a desk" value={query} change={(value) => updateNavigatorTab(tab, () => ({ query: value }))} />
       {error ? <Problem message={error} retry={load} /> : null}
-      {workspaces === null ? (error ? null : <p className="px-2 text-sm text-muted-foreground">Loading…</p>) :
-        shown.length ? <ul role="tree" aria-label="Projects">{shown.map((node) => row(node, 0))}</ul> :
-          <p className="px-2 text-sm text-muted-foreground">Nothing found.</p>}
+      <div>
+        {workspaces === null ? (error ? null : <p className="px-2 text-sm text-muted-foreground">Loading…</p>) :
+          shown.length ? <ul role="tree" aria-label="Projects">{shown.map((node) => row(node, 0))}</ul> :
+            <p className="px-2 text-sm text-muted-foreground">Nothing found.</p>}
+      </div>
     </nav>
   );
 }
 
-// === The page: tickets of the selected workspace ===
+const FoldButton = ({ sign, label, press }: { sign: string; label: string; press: () => void }) => (
+  <button type="button" aria-label={label} title={label} onClick={press}
+    className="flex size-6 items-center justify-center rounded text-base font-normal leading-none hover:bg-sidebar-accent hover:text-sidebar-foreground">{sign}</button>
+);
+
+// === The page: tickets of the selected workspace, or home until one is selected ===
 
 export function NavigatorPanel({ subPath }: PluginNavPanelProps) {
   const { tab, workspace: selected } = navigatorPage(decodeSubPath(subPath));
   const { workspaces, tree } = useWorkspaces();
+  const tabs = useWindowTabs();
+  const show = useShowInTree(tab, tree);
   useEffect(() => updateNavigatorTab(tab, () => ({ workspace: selected })), [tab, selected]);
   if (!selected) {
-    return (
-      <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
-        <p>Choose a project or a desk to see its tickets.<br />Nothing is created until you open something.</p>
-      </div>
-    );
+    if (workspaces === null) return null;
+    return <NavigatorHome tree={tree} tabs={tabs} choose={(name) => {
+      // A search left in the tree could hide the project.
+      updateNavigatorTab(tab, () => ({ query: "" }));
+      show(name, []);
+    }} />;
   }
   return <Board key={`${tab}/${selected}`} tab={tab} workspace={selected} node={findNode(tree, selected)} workspaces={workspaces ?? []} />;
 }
@@ -193,33 +272,67 @@ function Board({ tab, workspace, node, workspaces }: {
   // A search would hide the ticket the person is asked to look for.
   useEffect(() => { if (outcome?.check) setQuery(""); }, [outcome]);
 
-  const open = async (what: string, request: OpenRequest) => {
-    if (isOpening()) return;
+  /** One request at a time. The page it was sent from can be gone when the answer comes. */
+  const ask = async (what: string, request: OpenRequest, numbered?: (ticket: string) => void): Promise<OpenedTicket> => {
+    if (isOpening()) throw new Error("Duet is opening another ticket. Try again once it has opened.");
+    const done = (outcome?: { message: string; ticket?: string; check?: boolean }) => updateNavigator((memory) => ({
+      opening: null, answered: memory.answered + 1, outcomes: { ...memory.outcomes, [workspace]: outcome },
+    }));
     updateNavigator((memory) => ({ opening: { tab, workspace, what }, outcomes: { ...memory.outcomes, [workspace]: undefined } }));
     try {
-      // The ticket's tab takes the place of this one, so what was typed here goes with it.
-      await openTicketInTab(tab ? { ...request, instead: tab } : request);
-      updateNavigator((memory) => ({ opening: null, answered: memory.answered + 1 }));
+      // The ticket's tab takes the place of this one.
+      const opened = await openTicketInTab(tab ? { ...request, instead: tab } : request, numbered);
+      done();
+      return opened;
     } catch (cause) {
       const ticket = cause instanceof TicketNotShownError ? cause.ticket : undefined;
-      // A refusal says itself what to do. Without one the ticket may be there.
-      const advice = isNewTicket(request) && !ticket && !isRefusal(cause)
-        ? "\nThe new ticket isn't confirmed. Check whether it is in the list before you create it again." : "";
-      const prompt = ticket && "prompt" in request ? request.prompt : undefined;
-      // The ticket exists: its prompt waits for its tab, not in the form that would create it again.
-      if (ticket && isNewTicket(request)) updateNavigatorTab(tab, ({ prompts }) => ({ prompts: { ...prompts, [workspace]: "" } }));
-      updateNavigator((memory) => ({
-        opening: null,
-        answered: memory.answered + 1,
-        outcomes: { ...memory.outcomes, [workspace]: { message: text(cause) + advice, ticket, prompt, check: isNewTicket(request) && !ticket } },
-      }));
+      if (what !== "new" || ticket) done({ message: text(cause), ticket });
+      else {
+        // A refusal says itself what to do. Without one the ticket may be there.
+        const advice = isRefusal(cause) ? "" : "\nThe new ticket isn't confirmed. Check whether it is in the list before you create it again.";
+        done({ message: `${text(cause)}${advice}\nWhat you wrote is kept in the New ticket form.`, check: true });
+      }
+      throw cause;
     }
+  };
+  // The outcome is on the page.
+  const open = (what: string, request: OpenRequest) => { if (!isOpening()) void ask(what, request).catch(() => {}); };
+
+  /**
+   * Make a ticket and start its first thread. Rejects unless the thread is known to have started:
+   * the form then puts back what was written, under a key that by then may belong to the ticket.
+   */
+  const create = async (key: string, request: NewThreadRequest, agent: string) => {
+    let ticket = "";
+    if (!isOpening()) drafts.sent(key);
+    let opened: OpenedTicket;
+    try {
+      opened = await ask("new", { workspace, new: true }, (number) => {
+        // Before the window moves to the ticket's tab: its page needs all of this at once.
+        ticket = number;
+        drafts.give(key, number, agent);
+        setFirstLaunch(number, { state: "starting", agent });
+        updateNavigatorTab(tab, ({ forms }) => ({ forms: { ...forms, [workspace]: false } }));
+      });
+    } catch (cause) {
+      if (ticket) setFirstLaunch(ticket, null);
+      throw cause;
+    }
+    try {
+      opened.showThread(await startThread(rpc, { tab: ticket, agent, request }));
+    } catch (cause) {
+      setFirstLaunch(ticket, { state: "failed", message: text(cause) });
+      throw cause;
+    }
+    drafts.started(ticket);
+    // The window is on its way to the thread. An empty form must not show up in between.
+    window.setTimeout(() => setFirstLaunch(ticket, null), 1000);
   };
 
   const desk = board !== null && board.owner !== null && board.owner.name !== workspace;
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-3xl space-y-4 p-4 md:p-6" data-duet-board={workspace}>
+    <div className="h-full overflow-y-auto" style={{ padding: "0 20px" }}>
+      <div className="space-y-4" style={{ maxWidth: 780, margin: "28px auto 32px" }} data-duet-board={workspace}>
         <header className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="flex items-center gap-2 text-xl font-semibold">
@@ -228,7 +341,7 @@ function Board({ tab, workspace, node, workspaces }: {
             {node?.workspace.description ? <p className="mt-1 text-sm text-muted-foreground">{node.workspace.description}</p> : null}
           </div>
           {board?.actions.includes("home") ? (
-            <button type="button" disabled={opening !== null} onClick={() => void open("home", { workspace, home: true })}
+            <button type="button" disabled={opening !== null} onClick={() => open("home", { workspace, home: true })}
               className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground disabled:opacity-50">
               {opening === "home" ? "Opening…" : desk ? "Open desk" : "Open project"}
             </button>
@@ -240,7 +353,7 @@ function Board({ tab, workspace, node, workspaces }: {
             <p className="whitespace-pre-wrap">{outcome.message}</p>
             <div className="flex gap-2 text-foreground">
               {outcome.ticket ? (
-                <button type="button" disabled={opening !== null} onClick={() => void open(outcome.ticket!, { existing: outcome.ticket!, prompt: outcome.prompt })}
+                <button type="button" disabled={opening !== null} onClick={() => open(outcome.ticket!, { existing: outcome.ticket! })}
                   className="rounded-md border border-border bg-background px-2.5 py-1 hover:bg-muted disabled:opacity-50">Open {outcome.ticket}</button>
               ) : null}
               <button type="button" onClick={() => updateNavigator((memory) => ({ outcomes: { ...memory.outcomes, [workspace]: undefined } }))}
@@ -257,7 +370,7 @@ function Board({ tab, workspace, node, workspaces }: {
           board.code === null ? <AssignCode board={board} workspaces={workspaces} assign={assign} /> : (
             <>
               {board.actions.includes("new") ? (
-                <NewTicket tab={tab} workspace={workspace} busy={opening !== null} create={(prompt) => open("new", { workspace, prompt })} />
+                <NewTicket tab={tab} workspace={workspace} create={create} />
               ) : null}
               {board.tickets.length > 8 || query ? <SearchField label="Find a ticket" value={query} change={setQuery} /> : null}
               <Shelf title="In work" tickets={board.tickets} shelf="work" query={query} opening={opening} open={open} />
@@ -283,12 +396,12 @@ function Board({ tab, workspace, node, workspaces }: {
   }
 }
 
-/** The first prompt of a new ticket. Its manager gets it and gives the ticket a name. */
-function NewTicket({ tab, workspace, busy, create }: { tab: string; workspace: string; busy: boolean; create: (prompt: string) => Promise<void> }) {
-  const draft = useNavigatorTab(tab).prompts[workspace] ?? "";
-  const [open, setOpen] = useState(Boolean(draft));
-  const [speaking, setSpeaking] = useState(false);
-  const change = (prompt: string) => updateNavigatorTab(tab, ({ prompts }) => ({ prompts: { ...prompts, [workspace]: prompt } }));
+/** The form of a new ticket's first thread, the same as in the ticket's tab. */
+function NewTicket({ tab, workspace, create }: {
+  tab: string; workspace: string; create: (key: string, request: NewThreadRequest, agent: string) => Promise<void>;
+}) {
+  const open = useNavigatorTab(tab).forms[workspace] === true;
+  const setOpen = (on: boolean) => updateNavigatorTab(tab, ({ forms }) => ({ forms: { ...forms, [workspace]: on } }));
   if (!open) {
     return (
       <button type="button" onClick={() => setOpen(true)} className="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm font-medium hover:bg-muted">
@@ -296,41 +409,45 @@ function NewTicket({ tab, workspace, busy, create }: { tab: string; workspace: s
       </button>
     );
   }
-  const ready = draft.trim() !== "" && !busy && !speaking;
-  const submit = (event: FormEvent) => {
+  return <NewTicketForm tab={tab} workspace={workspace} create={create} close={() => setOpen(false)} />;
+}
+
+function NewTicketForm({ tab, workspace, create, close }: {
+  tab: string; workspace: string; create: (key: string, request: NewThreadRequest, agent: string) => Promise<void>; close: () => void;
+}) {
+  const [key] = useState(() => drafts.ofProject(tab, workspace));
+  const color = useWindowTabs().find(({ id }) => id === tab)?.color ?? null;
+  // BB takes Escape as the way back and would leave the navigator.
+  const keepEscape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
     event.preventDefault();
-    if (ready) void create(draft.trim());
+    event.stopPropagation();
   };
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Escape") {
-      // BB would leave the navigator. What is written stays: it can be long.
-      event.preventDefault();
-      event.stopPropagation();
-    } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      event.currentTarget.form?.requestSubmit();
-    }
+  // Its editor does so itself, before the key gets here, even while a menu of mentions is open.
+  const keepEditorEscape = (event: KeyboardEvent) => {
+    if (event.target instanceof HTMLElement && event.target.isContentEditable) keepEscape(event);
   };
   return (
-    <form onSubmit={submit} className="space-y-2 rounded-lg border border-border p-3">
-      <VoiceInputTextarea autoFocus rows={4} value={draft} onValueChange={change} onVoiceInputActiveChange={setSpeaking} onKeyDown={onKeyDown}
-        aria-label="First prompt of the new ticket" placeholder="What's on your mind? Write it as it comes."
-        style={{ fieldSizing: "content", maxHeight: "50vh" } as CSSProperties}
-        className="block w-full resize-none rounded-md border border-border bg-background px-2.5 py-2 text-sm outline-none focus:ring-2 focus:ring-ring" />
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <p className="mr-auto text-xs text-muted-foreground">The intent manager will name the ticket and answer you.</p>
-        <button type="button" onClick={() => { change(""); setOpen(false); }} className="rounded-md px-2.5 py-1.5 text-sm text-muted-foreground hover:bg-muted">Cancel</button>
-        <button type="submit" disabled={!ready} className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground disabled:opacity-50">
-          {busy ? "Creating…" : "Create and open"}
-        </button>
+    <section aria-label="New ticket" className="pb-4" onKeyDown={keepEscape} onKeyDownCapture={keepEditorEscape}>
+      <div className="mb-2 flex items-center justify-between">
+        <h2 className="text-sm font-semibold">New ticket</h2>
+        <button type="button" onClick={close} className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted">Cancel</button>
       </div>
-    </form>
+      <ThreadForm source={{ project: workspace }} draftKey={key} color={color} preferred={MANAGER.agent} focusRequest={1}
+        send={(request, agent) => create(key, request, agent)} />
+    </section>
   );
+}
+
+/** The page is one path in the header: opening the form goes one step further along it. */
+export function useNavigatorTitle({ subPath }: PluginNavPanelProps) {
+  const { tab, workspace } = navigatorPage(decodeSubPath(subPath));
+  return useNavigatorTab(tab).forms[workspace] ? { title: "New thread" } : null;
 }
 
 function Shelf({ title, hint, tickets, shelf, query, opening, open }: {
   title: string; hint?: string; tickets: readonly BoardTicket[]; shelf: "work" | "backlog"; query: string;
-  opening: string | null; open: (what: string, request: OpenRequest) => Promise<void>;
+  opening: string | null; open: (what: string, request: OpenRequest) => void;
 }) {
   const rows = shelfRows(tickets, shelf, query);
   if (!rows.length) return null;
@@ -343,7 +460,7 @@ function Shelf({ title, hint, tickets, shelf, query, opening, open }: {
         {rows.map(({ ticket, child }) => (
           <li key={ticket.number} className={child ? "ml-3 border-l border-border pl-3" : ""}>
             <button type="button" disabled={opening !== null} data-ticket={ticket.number} title={ticket.error ?? undefined}
-              onClick={() => void open(ticket.number, { existing: ticket.number })}
+              onClick={() => open(ticket.number, { existing: ticket.number })}
               className="flex min-h-9 w-full items-center gap-3 rounded-md px-2 py-1 text-left text-sm hover:bg-muted disabled:opacity-60">
               <span className="shrink-0 font-mono text-xs text-muted-foreground">{ticket.number}</span>
               <span className={`min-w-0 truncate ${ticket.ticket_type === "task" || ticket.ticket_type === "project" ? "" : "font-semibold"}`}>{ticket.icon} {spaced(ticket.name)}</span>

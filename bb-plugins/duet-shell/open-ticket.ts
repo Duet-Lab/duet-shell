@@ -3,21 +3,18 @@ import type { DuetTab, IntentTab } from "./tabs.ts";
 
 /**
  * What the navigator asks to open: a ticket, a new one, or the Curator of a workspace.
- *
- * `prompt` is what the person wrote to start a new ticket. Duet gives the ticket
- * only a number, and the manager names it from the prompt. With `existing` it
- * belongs to a ticket made a moment ago whose tab didn't open then.
+ * Duet gives a new ticket only a number: the agent of its first thread names it.
  */
 export type OpenRequest = (
-  | { existing: string; prompt?: string }
-  | { workspace: string; prompt: string }
+  | { existing: string }
+  | { workspace: string; new: true }
   | { workspace: string; home: true }
 ) & {
   /** The New intent tab where it was chosen. The ticket's tab takes its place. */
   instead?: string;
 };
 
-export const isNewTicket = (request: OpenRequest) => "workspace" in request && "prompt" in request;
+export const isNewTicket = (request: OpenRequest) => "new" in request;
 
 interface OpenedTicket {
   ticket: { number: string; name: string | null };
@@ -27,6 +24,8 @@ interface OpenedTicket {
 
 export interface OpenResult {
   ticket: { number: string; name: string };
+  /** Without a name the manager doesn't greet: the first words there are for the agent the person chooses. */
+  named: boolean;
   /** Null when the ticket is there but its tab didn't open; `failure` says why. */
   tab: IntentTab | null;
   failure?: string;
@@ -65,13 +64,14 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
     throw error;
   }
   const ticket = { number: opened.ticket.number, name: opened.ticket.name || opened.ticket.number };
+  const named = Boolean(opened.ticket.name);
   const errors = opened.errors ?? [];
   try {
-    if (opened.tab) return { ticket, tab: await known(opened.tab, instead), created: false, errors };
+    if (opened.tab) return { ticket, named, tab: await known(opened.tab, instead), created: false, errors };
     const answer = await createTab(ticket);
-    return { ticket, tab: await known(answer.tab, instead), created: answer.created, errors };
+    return { ticket, named, tab: await known(answer.tab, instead), created: answer.created, errors };
   } catch (error) {
-    return { ticket, tab: null, created: false, errors, failure: error instanceof Error ? error.message : String(error) };
+    return { ticket, named, tab: null, created: false, errors, failure: error instanceof Error ? error.message : String(error) };
   }
 
   async function createTab({ number, name }: { number: string; name: string }) {
@@ -90,14 +90,9 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
   }
 }
 
-/** The first message of the manager that starts with every new tab. */
+/** The first message of the manager that starts with every new tab of a ticket that has a name. */
 export const MANAGER = {
   agent: "IntentManager", title: "intent-manager", model: "astra", effort: "medium",
   message: "The person has just opened this ticket's tab. Read its documents. Say in a line or two what this is " +
     "and what is alive in it now, then leave the floor to them. Don't start the work.",
 } as const;
-
-/** What to do with it is in the manager's own instructions. Everything after the first paragraph is the person's. */
-export const firstMessage = (prompt?: string): string => prompt
-  ? `The person is starting a new ticket. It has only a number so far. Set it up from their first prompt, which follows in their own words.\n\n${prompt}`
-  : MANAGER.message;

@@ -1,15 +1,14 @@
 import { useSyncExternalStore } from "react";
+import type { OpenBranches } from "./navigator-api";
 
 /**
  * What the navigator keeps while its window is open: the search, the open
- * branches, and forms that aren't finished. The tree and the page are separate
+ * branches, and what is on its page. The tree and the page are separate
  * parts of BB's layout and come and go with the route, so it can't live in them.
  */
 interface NavigatorMemory {
   /** What belongs to one New intent tab, by its ID. */
   pages: Readonly<Record<string, NavigatorTabMemory>>;
-  /** Branches the person opened or closed. Others follow the default. */
-  branches: Readonly<Record<string, boolean>>;
   /** Unfinished codes, by workspace. */
   codes: Readonly<Record<string, string>>;
   /**
@@ -21,9 +20,9 @@ interface NavigatorMemory {
   answered: number;
   /**
    * How the last attempt in a workspace failed. It stays until the next one or until it is
-   * dismissed. A `ticket` is there without its tab, and `prompt` is still to reach its manager. With `check` a new ticket may be there without a confirmation.
+   * dismissed. A `ticket` is there without its tab. With `check` a new ticket may be there without a confirmation.
    */
-  outcomes: Readonly<Record<string, { message: string; ticket?: string; prompt?: string; check?: boolean } | undefined>>;
+  outcomes: Readonly<Record<string, { message: string; ticket?: string; check?: boolean } | undefined>>;
   /** Grows when the tree has to be read again. */
   version: number;
 }
@@ -31,14 +30,16 @@ interface NavigatorMemory {
 interface NavigatorTabMemory {
   /** The search in the tree. */
   query: string;
-  /** Unfinished first prompts of new tickets, by workspace. */
-  prompts: Readonly<Record<string, string>>;
+  /** What is open in the tree. Null until the person opens or closes something: the way to the page is. */
+  branches: OpenBranches | null;
+  /** Workspaces whose form of a new ticket is open. The page's title says so too. */
+  forms: Readonly<Record<string, boolean>>;
   /** The workspace on the page, so that the tab returns to it. */
   workspace: string;
 }
 
-const EMPTY_TAB: NavigatorTabMemory = { query: "", prompts: {}, workspace: "" };
-let memory: NavigatorMemory = { pages: {}, branches: {}, codes: {}, opening: null, answered: 0, outcomes: {}, version: 0 };
+const EMPTY_TAB: NavigatorTabMemory = { query: "", branches: null, forms: {}, workspace: "" };
+let memory: NavigatorMemory = { pages: {}, codes: {}, opening: null, answered: 0, outcomes: {}, version: 0 };
 const listeners = new Set<() => void>();
 
 export const chosenWorkspace = (tab: string) => memory.pages[tab]?.workspace ?? "";

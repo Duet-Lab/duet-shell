@@ -2,7 +2,7 @@ import { AlphaSource } from "./alpha-source";
 import { definePluginApp, type BbNavigate } from "@get-bb/plugin-sdk/app";
 import { IntentTabsOverlay, visibleIntentTabAt } from "./intent-tabs";
 import { askForNewThread, navigatorSelected } from "./active-intent";
-import { NavigatorPanel, NavigatorTree } from "./navigator";
+import { NavigatorPanel, NavigatorTree, useNavigatorTitle } from "./navigator";
 import { desktopPlatform, intentTabCommands, newThreadCommand } from "./intent-tab-commands";
 import { IntentComposer } from "./intent-composer";
 import { ProjectFilesOverlay } from "./project-files";
@@ -35,11 +35,12 @@ export default definePluginApp((app) => {
   });
   app.slots.navPanel({
     id: "navigator",
-    title: "Businesses",
-    icon: "Plus",
+    title: "New workspace",
+    icon: "AppWindow",
     path: "navigator",
     experimental_hideFromNavigation: true,
     experimental_sidebar: NavigatorTree,
+    experimental_usePageTitle: useNavigatorTitle,
     component: NavigatorPanel,
   });
   app.slots.fileOpener({ id:"alpha-source", title:"Duet: location in source", extensions:[], component:AlphaSource });
