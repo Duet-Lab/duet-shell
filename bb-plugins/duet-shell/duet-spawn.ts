@@ -65,7 +65,7 @@ export async function resolveCallerTab(
       code: "missing_intent",
       hint: child
         ? "Report this to the user. A child needs a parent in a Workspace Tab. Do not substitute an independent thread."
-        : "Specify the intended focus ticket with --tab (or --workspace).",
+        : "Specify the intended workspace ticket with --tab (or --workspace).",
     });
   }
   return { tab, caller: first };
@@ -214,7 +214,7 @@ export function createDuetCli(
         ],
         options: {
           tab: {
-            ...string("Focus ticket for an independent thread, e.g. ABCX01. Incompatible with --child."),
+            ...string("Workspace ticket for an independent thread, e.g. ABCX01. Incompatible with --child."),
             aliases: ["workspace"],
           },
           agent: string("Exact Duet agent name. Omit to reuse the calling agent."),
@@ -286,7 +286,7 @@ export function createDuetCli(
           let explicitTab: string | undefined;
           if (o.tab !== undefined) {
             explicitTab = ticket(o.tab);
-            if (!explicitTab) invalid(`Invalid --tab "${o.tab}". Use a focus ticket such as ABCX01.`);
+            if (!explicitTab) invalid(`Invalid --tab "${o.tab}". Use a ticket number such as ABCX01.`);
           }
           const sendAt = dispatchTime(o["send-at"]);
           const options = sessionOptions(o.option);

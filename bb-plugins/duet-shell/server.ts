@@ -1,6 +1,7 @@
 import { agentByName, agentProjects, deployAgent, listAgents, portraitCandidates, type AgentSource } from "./agent-target";
 import { agentEnvironments, type AgentTarget } from "./agent-environment";
 import { codexTrust } from "./codex-trust";
+import { composeBbDuetInstructions, isDuetAgentProjectPath, loadDuetDataPath } from "./duet-intro";
 import { createDuetCli, resolveCallerTab, spawnThread } from "./duet-spawn";
 import { pageCliCommands } from "./page-cli";
 import { searchCliCommands } from "./search-cli";
@@ -87,7 +88,7 @@ export type AddressResult =
   | { kind: "same"; path: string; canonical: string }
   | (FileView & { canonical: string });
 
-/** A folder of a focus ticket, for the map of the explorer. */
+/** A folder of a workspace ticket, for the map of the explorer. */
 export interface FocusFolder {
   address: string;
   path: string;
@@ -378,6 +379,25 @@ export const rpcContract = defineRpcContract({
 });
 
 export default async function plugin(bb: BbPluginApi) {
+  const bbDuetInstructions = composeBbDuetInstructions();
+  const duetDataPath = loadDuetDataPath();
+  const duetProjectIds = new Set<string>();
+  try {
+    const existingProjects = await bb.sdk.projects.list();
+    for (const proj of existingProjects) {
+      if (proj.sources.some((s) => isDuetAgentProjectPath(s.path, duetDataPath))) {
+        duetProjectIds.add(proj.id);
+      }
+    }
+  } catch (error) {
+    bb.log.warn(
+      `Could not inspect BB projects for Duet agents at startup: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  bb.agents.contributeInstructions(({ projectId }) =>
+    projectId && duetProjectIds.has(projectId) ? bbDuetInstructions : null,
+  );
+
   let primaryHostId: string | undefined;
   const refreshPrimaryHostId = async (signal?: AbortSignal) => {
     try {
@@ -486,7 +506,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Where the rows of each tab's sidebar are on disk, for the watcher.
   const rowPaths = new Map<string, string[]>();
 
-  const projectFor = agentProjects(bb.sdk);
+  const projectFor = agentProjects(bb.sdk, (projectId) => duetProjectIds.add(projectId));
   const environment = agentEnvironments(bb.sdk, projectFor, (agent, tab) => deployAgent(backendUrl(), agent, tab));
   const trust = codexTrust(bb.log);
   const catalog = modelCatalog(bb.sdk);

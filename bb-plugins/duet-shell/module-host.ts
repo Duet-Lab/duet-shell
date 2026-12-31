@@ -1,20 +1,70 @@
 // What the host entry does for Duet modules, apart from BB's wiring.
 
+import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
+import { promisify } from "node:util";
 import { DuetError } from "./duet-api.ts";
+import { duetExecutableCandidates } from "./duet-intro.ts";
 import type { HostAnswer, LoadedModule, ModuleTarget, RunOutcome, RunRequest } from "./module-contract.ts";
 import { RUN_HOST_DEADLINE_MS } from "./module-contract.ts";
 import { ANSWER_LIMIT_BYTES, runToCompletion, type Spawner } from "./module-runner.ts";
 import {
   describeCommands,
+  isModuleAddress,
+  isModuleName,
   listCommands,
-  locateModule,
+  locateModuleInIndex,
   mapModule,
   ModuleError,
   planRun,
+  readIndex,
   verifyEnvironment,
   type Locate,
 } from "./module-store.ts";
+
+const execFileAsync = promisify(execFile);
+
+const LEGACY_DUET_CORE_COMMON: Readonly<Record<string, string>> = {
+  "duet-core:planning": "common:planning",
+  "duet-core:save": "common:save",
+  "duet-core:check": "common:check",
+};
+
+export type LiveIndex = () => Promise<ReadonlyMap<string, string> | null>;
+
+/** Query installed `<bundle>:<module> -> @address` map from `duet module list --json` when `.duet/modules.json` is absent. */
+export async function queryLiveModuleIndex(
+  candidates: readonly string[] = duetExecutableCandidates(),
+): Promise<Map<string, string> | null> {
+  for (const bin of candidates) {
+    try {
+      const { stdout } = await execFileAsync(bin, ["module", "list", "--json"], {
+        encoding: "utf-8",
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      const parsed = JSON.parse(stdout) as { modules?: { name?: unknown; address?: unknown }[] };
+      if (!Array.isArray(parsed?.modules)) continue;
+      const map = new Map<string, string>();
+      for (const row of parsed.modules) {
+        if (typeof row?.name === "string" && typeof row?.address === "string" && isModuleName(row.name) && isModuleAddress(row.name, row.address)) {
+          map.set(row.name, row.address);
+        }
+      }
+      return map;
+    } catch {
+      // Try next binary candidate.
+    }
+  }
+  return null;
+}
+
+function resolveLegacyModuleName(requested: string, index: ReadonlyMap<string, string>): string {
+  const normalized = requested.normalize("NFC");
+  if (index.has(normalized)) return normalized;
+  const replacement = LEGACY_DUET_CORE_COMMON[normalized];
+  return replacement && index.has(replacement) ? replacement : normalized;
+}
 
 /** Expand whole arguments and option values only. Never tokenize or evaluate shell text. */
 export async function moduleArguments(argv: readonly string[], locate: Locate): Promise<string[]> {
@@ -54,15 +104,53 @@ async function answer<T>(work: () => Promise<T>): Promise<HostAnswer<T>> {
   }
 }
 
-async function target(request: ModuleTarget, duetDataPath: string, locate: Locate) {
+async function target(
+  request: ModuleTarget,
+  duetDataPath: string,
+  locate: Locate,
+  liveIndex: LiveIndex = queryLiveModuleIndex,
+) {
   const { environment } = await verifyEnvironment(request.environmentPath, duetDataPath);
-  return { environment, module: await locateModule(environment, request.name, locate) };
+  let index: Map<string, string> | null = null;
+  try {
+    index = await readIndex(environment);
+  } catch (error) {
+    if (!(error instanceof ModuleError && error.code === "missing")) {
+      throw error;
+    }
+  }
+
+  if (index !== null) {
+    try {
+      return { environment, module: await locateModuleInIndex(index, request.name, locate) };
+    } catch (error) {
+      const normalized = request.name.normalize("NFC");
+      if (!(error instanceof ModuleError && (error.code === "missing" || error.code === "unknown_module") && normalized in LEGACY_DUET_CORE_COMMON)) {
+        throw error;
+      }
+    }
+  }
+
+  const live = await liveIndex();
+  if (!live) {
+    throw new ModuleError(
+      "missing",
+      `No module index in ${environment} and \`duet module list\` could not be queried. Run \`duet module load ${request.name}\` directly.`,
+    );
+  }
+  const effectiveName = resolveLegacyModuleName(request.name, live);
+  return { environment, module: await locateModuleInIndex(live, effectiveName, locate) };
 }
 
 /** The module's map: where its files are on this machine and how large, never what they say. */
-export function loadModule(request: ModuleTarget, duetDataPath: string, locate: Locate): Promise<HostAnswer<LoadedModule>> {
+export function loadModule(
+  request: ModuleTarget,
+  duetDataPath: string,
+  locate: Locate,
+  liveIndex?: LiveIndex,
+): Promise<HostAnswer<LoadedModule>> {
   return answer(async () => {
-    const { module } = await target(request, duetDataPath, locate);
+    const { module } = await target(request, duetDataPath, locate, liveIndex);
     const [map, commands] = await Promise.all([mapModule(module), listCommands(module)]);
     const loaded: LoadedModule = {
       name: module.name,
@@ -91,10 +179,11 @@ export function runScript(args: {
   signal: AbortSignal;
   baseEnv?: NodeJS.ProcessEnv;
   deadlineMs?: number;
+  liveIndex?: LiveIndex;
 }): Promise<HostAnswer<RunOutcome>> {
   const { request } = args;
   return answer(async () => {
-    const { environment, module } = await target(request, args.duetDataPath, args.locate);
+    const { environment, module } = await target(request, args.duetDataPath, args.locate, args.liveIndex);
     const argv = await moduleArguments(request.args, args.locate);
     const plan = await planRun(module, request.script, argv);
     const env: NodeJS.ProcessEnv = {

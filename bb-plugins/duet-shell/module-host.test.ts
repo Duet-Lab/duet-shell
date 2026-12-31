@@ -1,7 +1,7 @@
 // Runs real uv and Deno in a temporary Duet data folder; skips a runner that is not installed.
 import { deepStrictEqual, equal, match, rejects } from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { experimental_spawnPortableOutputProcess } from "@get-bb/plugin-sdk/host";
@@ -308,4 +308,31 @@ test("output that would not fit in one host answer keeps its end and says it was
   equal(fitted.truncated, true);
   equal(fitted.stdout.endsWith("END"), true);
   equal(Buffer.byteLength(JSON.stringify(fitted)) <= 4000, true);
+});
+
+test("already-open BB threads resolve modules live after .duet/modules.json removal and alias duet-core:* to common:*", async t => {
+  const f = await duetFixture();
+  t.after(f.cleanup);
+  await rm(join(f.environment, ".duet"), { recursive: true, force: true });
+
+  const commonSave = join(f.project, "instructions", "common", "modules", "save");
+  await mkdir(commonSave, { recursive: true });
+  await writeFile(join(commonSave, "main.md"), "---\nread_when: !save\n---\nSave point.\n");
+
+  const live = async () =>
+    new Map<string, string>([
+      ["writing:notes", "@Lab/instructions/writing/modules/notes"],
+      ["common:save", "@Lab/instructions/common/modules/save"],
+    ]);
+
+  const direct = await loadModule({ environmentPath: f.environment, name: "writing:notes" }, f.duetData, f.locate, live);
+  equal(direct.ok, true);
+  if (direct.ok) equal(direct.value.folder, f.module);
+
+  const aliased = await loadModule({ environmentPath: f.environment, name: "duet-core:save" }, f.duetData, f.locate, live);
+  equal(aliased.ok, true);
+  if (aliased.ok) {
+    equal(aliased.value.name, "common:save");
+    equal(aliased.value.folder, commonSave);
+  }
 });

@@ -19,10 +19,12 @@ export const newTicketNote = (ticket: string): string => `
 ---
 Note from Duet: the message above starts a new ticket, ${ticket}. It has only a number so far.
 Once you understand what the person wants, and before you start the work, set the ticket up
-with one \`edit_ticket\` call: a name, an emoji and a short description in the manner of its
-neighbors. If it clearly belongs to more business desks, add them after the ones it already
-lists: \`additional_projects\` replaces the whole list. The folder moves with the name, so use the
-path from the answer from then on. Save the person's words verbatim in the ticket's \`INDEX.md\`.
+with one \`duet ticket edit ${ticket}\` call (\`--name\`, \`--icon\`, \`--description\` in the manner of its
+neighbors). If it clearly belongs to more business desks, pass any already-listed additional
+projects first and add the new ones after them with \`--additional @Project\` (repeating
+\`--additional\` replaces the whole list), then re-run \`duet orient '@${ticket}'\` so you see
+their modules and entry points. The folder moves with the name, so use \`@${ticket}\` or the path from
+the answer from then on. Save the person's words verbatim in \`@${ticket}/INDEX.md\`.
 Then go on with what they asked.`;
 
 const TITLE_LENGTH = 80;

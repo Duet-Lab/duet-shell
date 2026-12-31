@@ -53,6 +53,9 @@ test("the first thread of a ticket without a name gets the note, hidden, after t
   const [mine, note, ...rest] = inputs(spawned[0]);
   deepStrictEqual([mine, rest], [words("Plant a garden"), []]);
   deepStrictEqual([note.visibility, note.text], ["agent-only", newTicketNote("LAB001")]);
+  match(note.text, /duet ticket edit LAB001/);
+  match(note.text, /already-listed additional\s+projects first/);
+  match(note.text, /duet orient '@LAB001'/);
   equal(spawned[0].title, "Plant a garden");
   deepStrictEqual([spawned[0].projectId, spawned[0].sectionId, spawned[0].pluginMetadata], ["agent", "sec_LAB001", { tab: "LAB001" }]);
   deepStrictEqual(spawned[0].environment, { type: "reuse", environmentId: "env" });

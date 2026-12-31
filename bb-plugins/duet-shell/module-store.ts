@@ -201,8 +201,17 @@ export interface ModuleLocation {
 
 /** Find `name` in the environment's index, resolve its source folder here, and confirm it. */
 export async function locateModule(environment: string, requested: string, locate: Locate): Promise<ModuleLocation> {
-  const name = requested.normalize("NFC");
   const index = await readIndex(environment);
+  return locateModuleInIndex(index, requested, locate);
+}
+
+/** Resolve `requested` from a preloaded `<bundle>:<module> -> @address` map and confirm its source folder. */
+export async function locateModuleInIndex(
+  index: ReadonlyMap<string, string>,
+  requested: string,
+  locate: Locate,
+): Promise<ModuleLocation> {
+  const name = requested.normalize("NFC");
   const address = index.get(name);
   if (address === undefined) {
     const known = [...index.keys()].sort();

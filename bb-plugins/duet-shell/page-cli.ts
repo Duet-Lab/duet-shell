@@ -138,7 +138,7 @@ function asStored(tab: IntentTab, page: Kept): Kept[] {
 
 export const workspaceOption = {
   type: "string",
-  description: "Focus ticket of the workspace, e.g. ABC001. Defaults to the calling thread's workspace.",
+  description: "Ticket of the workspace, e.g. ABC001. Defaults to the calling thread's workspace.",
   aliases: ["tab"],
 } as const;
 
@@ -151,7 +151,7 @@ export async function resolveWorkspace(deps: Pick<PageDeps, "tabs" | "callerTab"
   let explicit: string | undefined;
   if (option !== undefined) {
     explicit = focusTicket(option.trim());
-    if (!explicit) invalid(`Invalid --workspace "${option}". Use a focus ticket such as ABC001.`);
+    if (!explicit) invalid(`Invalid --workspace "${option}". Use a ticket number such as ABC001.`);
   } else if (!threadId) {
     invalid("Outside a BB thread, specify --workspace.");
   }

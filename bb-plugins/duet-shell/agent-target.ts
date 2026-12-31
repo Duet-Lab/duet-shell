@@ -154,7 +154,7 @@ async function findOrCreate(sdk: Sdk, agent: Agent, hostId: string, expectedId?:
   return named[0];
 }
 
-export function agentProjects(sdk: Sdk) {
+export function agentProjects(sdk: Sdk, onProject?: (projectId: string) => void) {
   // Concurrent first launches share project creation, not their threads.
   const pending = new Map<string, Promise<Project>>();
   return async (agent: Agent, expectedId?: string) => {
@@ -164,6 +164,7 @@ export function agentProjects(sdk: Sdk) {
     // under the same name without verifying the caller's project ID and source.
     if (expectedId !== undefined) {
       const project = await findOrCreate(sdk, agent, hostId, expectedId);
+      onProject?.(project.id);
       return { projectId: project.id, hostId };
     }
     const key = JSON.stringify([hostId, agent.name, agent.path]);
@@ -172,6 +173,8 @@ export function agentProjects(sdk: Sdk) {
       project = findOrCreate(sdk, agent, hostId).finally(() => pending.delete(key));
       pending.set(key, project);
     }
-    return { projectId: (await project).id, hostId };
+    const resolved = await project;
+    onProject?.(resolved.id);
+    return { projectId: resolved.id, hostId };
   };
 }
