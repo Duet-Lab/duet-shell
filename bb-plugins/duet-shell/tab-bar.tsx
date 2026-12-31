@@ -4,7 +4,7 @@ import { TabMenu, TabMenuItem } from "./tab-menu";
 import { classicPaint, paintFor, type Mood, type Paint } from "./wardrobe";
 import type { IntentTab } from "./tabs";
 import {
-  activeTabs, CLASSIC, dropIndex, makeRoom, neighborAfter, pausedAgo, pinnedTabs, visiblePins,
+  activeTabs, CLASSIC, dropIndex, makeRoom, neighborAfter, pinnedTabs, visiblePins,
   type Box, type Selection,
 } from "./window-tabs";
 
@@ -23,7 +23,7 @@ export interface BarActions {
   bringBack(tab: IntentTab): void;
 }
 
-const problem = (tab: IntentTab) => tab.errors.length
+export const problem = (tab: IntentTab) => tab.errors.length
   ? <span className="dit-warning" role="img" aria-label={`Problem: ${tab.errors[0]}`}>⚠</span> : null;
 
 /** Two solid bars. BB's own Pause icon is two empty outlines. */
@@ -44,7 +44,7 @@ function tabColor(paint: Paint): CSSProperties {
   return { "--dit-tab-color": paint.tab, "--dit-tab-text": paint.text } as CSSProperties;
 }
 
-const hint = (tab: IntentTab, ...more: string[]) => [tab.isNew || tab.name === tab.id ? tab.name : `${tab.id} ${tab.name}`, ...tab.errors, ...more].join("\n");
+export const hint = (tab: IntentTab, ...more: string[]) => [tab.isNew || tab.name === tab.id ? tab.name : `${tab.id} ${tab.name}`, ...tab.errors, ...more].join("\n");
 
 /** A menu of one action on a tab, opened with the right mouse button or the context menu key. */
 function useTabMenu(label: string, run: (tab: IntentTab) => void) {
@@ -233,55 +233,3 @@ export const PlusButton = ({ add }: { add: () => void }) => (
     <Icon name="Plus" aria-hidden="true" />
   </button>
 );
-
-const BasketIcon = () => (
-  <svg width="16" height="16" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.7"
-    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d="M2.5 7h13l-1.4 7.2a1.5 1.5 0 0 1-1.5 1.3H5.4a1.5 1.5 0 0 1-1.5-1.3L2.5 7z" />
-    <path d="M6 7l3-4.5L12 7" />
-  </svg>
-);
-
-/** The containing group also holds the Wardrobe. */
-export function Basket({ tabs, actions, notice }: { tabs: readonly IntentTab[]; actions: BarActions; notice?: ReactNode }) {
-  const button = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const [archive, setArchive] = useState(false);
-  const away = tabs.filter(({ place }) => place === "basket");
-  const paused = away.filter(({ archived }) => !archived);
-  const closed = away.filter(({ archived }) => archived);
-  const now = Date.now();
-  const line = (tab: IntentTab) => (
-    <TabMenuItem key={tab.id} title={hint(tab)} onSelect={() => { setOpen(false); actions.bringBack(tab); }}>
-      <span className="dit-emoji" aria-hidden="true">{tab.emoji}</span>
-      <span className="dit-name">{tab.name}</span>{problem(tab)}
-      <span className="dit-ago">{pausedAgo(tab.paused, now)}</span>
-      <Icon name="Play" className="size-3.5" aria-label="Bring back" />
-    </TabMenuItem>
-  );
-  return (
-    <>
-      {notice}
-      <button ref={button} type="button" className="dit-basket" aria-haspopup="menu" aria-expanded={open}
-        aria-label={`Basket, ${paused.length} paused`} onClick={() => { setArchive(false); setOpen(!open); }}>
-        <BasketIcon />
-        <span className="dit-basket-name">Basket</span>
-        <span className="dit-count" data-empty={paused.length ? undefined : ""}>{paused.length}</span>
-      </button>
-      {open && button.current && (
-        <TabMenu key={String(archive)} anchor={button.current} align="end" label={archive ? "Archive" : "Basket"} close={() => setOpen(false)}>
-          <div className="dit-menu-list">
-            {(archive ? closed : paused).map(line)}
-            {(archive ? closed : paused).length === 0 && (
-              <p className="dit-empty">{archive ? "No tabs of closed tickets." : "Nothing is paused."}</p>)}
-          </div>
-          <div className="dit-menu-foot">
-            <TabMenuItem onSelect={() => setArchive(!archive)}>
-              {archive ? "Back to the Basket" : `Archive (${closed.length})`}
-            </TabMenuItem>
-          </div>
-        </TabMenu>
-      )}
-    </>
-  );
-}

@@ -244,6 +244,55 @@ body:has([data-framed]) [data-duet-intent-tabs-bar] {
 [data-duet-menu] [data-duet-menu-item][aria-current] { font-weight: 600; }
 [data-duet-menu] .dit-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 [data-duet-menu] .dit-ago { flex: none; font-size: 12px; color: var(--muted-foreground); }
+/* The Basket, two columns of 233px. In each the icons, the thread under a business and the icon of
+   the Archive are centered at 16.5px; dots and names of enterprises start at 32px, names of tickets
+   at 45px. Heights of lines are odd, so that a rule and a dot fall on whole pixels. */
+[data-duet-menu]:has(> [data-basket]) { width: 488px; max-width: calc(100vw - 16px); padding: 6px; border-radius: 12px; }
+[data-basket] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 8px;
+  align-items: start;
+  /* Room for the ground of a business around its lines. */
+  margin: 0 -3px;
+  padding: 0 3px 3px;
+}
+[data-basket] > :not([data-half]) { grid-column: 1 / -1; }
+[data-basket] .dit-enterprise { display: flex; align-items: center; height: 21px; margin-bottom: 2px; font-size: 12px; font-weight: 600; line-height: 15px; }
+[data-basket] .dit-enterprise::before, [data-basket] .dit-enterprise::after { content: ""; height: 1px; background: var(--border); }
+[data-basket] .dit-enterprise::before { flex: none; width: 6px; margin-right: 3px; }
+[data-basket] .dit-enterprise::after { flex: 1; min-width: 12px; margin-left: 8px; }
+[data-basket] .dit-enterprise-icon { flex: none; display: flex; justify-content: center; width: 15px; margin-right: 8px; font-size: 13px; line-height: 1; }
+[data-basket] .dit-enterprise-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-basket] .dit-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; align-items: start; }
+[data-basket] [data-half] .dit-columns { grid-template-columns: minmax(0, 1fr); }
+[data-basket] .dit-business { position: relative; display: grid; grid-template-columns: 27px minmax(0, 1fr); }
+[data-basket] .dit-business + .dit-business { margin-top: 5px; }
+[data-basket] .dit-rail { position: relative; }
+[data-basket] .dit-business-icon { display: flex; align-items: center; justify-content: center; width: 21px; height: 25px; margin-left: 6px; font-size: 16.5px; line-height: 1; }
+[data-basket] .dit-thread { position: absolute; left: 16px; top: 25px; bottom: 12px; width: 1px; background: color-mix(in srgb, var(--foreground) 16%, transparent); }
+[data-basket] [data-duet-menu-item] { position: relative; min-height: 25px; gap: 6px; padding: 0 6px 0 5px; font-size: 12.5px; line-height: 15px; }
+/* What is pointed at has a dense ground, and its business a faint one, so that the two never compete.
+   Tickets of the enterprise itself have no icon to be tied to. The item that has the focus only
+   because the menu took it stays plain. */
+[data-basket] [data-duet-menu-item]:is(:hover, :focus) { background: transparent; }
+[data-basket] [data-duet-menu-item]:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--foreground) 11%, transparent); }
+[data-basket] .dit-business:not([data-root]):has([data-duet-menu-item]:is(:hover, :focus-visible))::before {
+  content: "";
+  position: absolute;
+  inset: -2px -2px -2px 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+[data-basket] .dit-business:has([data-duet-menu-item]:is(:hover, :focus-visible)) .dit-thread { background: color-mix(in srgb, var(--foreground) 34%, transparent); }
+[data-basket] .dit-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--dit-tab-color); box-shadow: inset 0 0 0 1px rgb(0 0 0 / 14%); }
+/* Navy and forest would be holes in a dark menu. */
+.dark [data-basket] .dit-dot { background: oklch(from var(--dit-tab-color) max(l, 0.62) c h); box-shadow: none; }
+[data-basket] .dit-loose { padding-left: 27px; }
+[data-basket] > .dit-loose:not(:first-child) { border-top: 1px solid var(--border); padding-top: 4px; }
+[data-basket] > .dit-empty { grid-column: 1 / -1; }
+[data-basket] + .dit-menu-foot > [data-duet-menu-item] { min-height: 27px; gap: 8px; padding: 0 9px; }
+[data-duet-menu] .dit-foot-icon { flex: none; width: 15px; height: 15px; }
 .dit-paused-thread {
   position: fixed;
   z-index: 45;
