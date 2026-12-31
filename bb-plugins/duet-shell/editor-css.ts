@@ -75,7 +75,10 @@ export const EDITOR_CSS = `
 .duet-editor .cm-lp-rule { display: inline-block; width: 100%; height: 1px; vertical-align: middle; background: var(--border); }
 .duet-editor .cm-lp-image { display: inline-block; max-width: 100%; border-radius: 0.6rem; border: 1px solid var(--border); margin: 0.35rem 0; vertical-align: top; }
 .duet-editor .cm-lp-missing { color: var(--muted-foreground); font-style: italic; }
-.duet-editor .cm-lp-block { padding: 2px 0; }
+/* A block is a piece of a page, drawn by BB. The editor keeps every line break of its own text and
+   lets a word break anywhere; a block would inherit both. BB leaves line breaks between the rows and
+   cells of a table that mean nothing on a page, and here each of them would stand as an empty line. */
+.duet-editor .cm-lp-block { padding: 2px 0; white-space: normal; word-break: normal; }
 .duet-editor .cm-lp-block > .duet-md-doc > :last-child, .duet-editor .cm-lp-block > .duet-md-doc > div > :last-child { margin-bottom: 0; }
 
 .cm-duet-search { display: flex; flex-direction: column; gap: 6px; padding: 7px 12px; font-size: 0.75rem; font-family: var(--font-sans, inherit); }
