@@ -12,7 +12,7 @@ import { NavigatorHome } from "./navigator-home";
 import {
   answeredOpenings, isOpening, updateNavigator, updateNavigatorTab, useNavigatorMemory, useNavigatorTab,
 } from "./navigator-store";
-import { MANAGER, type OpenRequest } from "./open-ticket";
+import { type OpenRequest } from "./open-ticket";
 import type { rpcContract } from "./server";
 import { reasonOf as text, startThread, ThreadForm } from "./thread-form";
 import { drafts } from "./ticket-drafts";
@@ -433,7 +433,7 @@ function NewTicketForm({ tab, workspace, create, close }: {
         <h2 className="text-sm font-semibold">New ticket</h2>
         <button type="button" onClick={close} className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted">Cancel</button>
       </div>
-      <ThreadForm source={{ project: workspace }} draftKey={key} color={color} preferred={MANAGER.agent} focusRequest={1}
+      <ThreadForm source={{ project: workspace }} draftKey={key} color={color} focusRequest={1}
         send={(request, agent) => create(key, request, agent)} />
     </section>
   );

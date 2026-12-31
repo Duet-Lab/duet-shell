@@ -92,7 +92,10 @@ export async function openTicket(request: OpenRequest, { backendUrl, createSecti
 
 /** The first message of the manager that starts with every new tab of a ticket that has a name. */
 export const MANAGER = {
-  agent: "IntentManager", title: "intent-manager", model: "astra", effort: "medium",
-  message: "The person has just opened this ticket's tab. Read its documents. Say in a line or two what this is " +
-    "and what is alive in it now, then leave the floor to them. Don't start the work.",
+  agent: "Элон", title: "элон", model: "astra", effort: "high",
+  message: "The person has just opened a workspace tab for this existing ticket for the first time. " +
+    "Read its documents; stay strictly read-only (don't edit files or start the work). " +
+    "In a few sharp lines say what this ticket is and what is actually alive vs stale in it now, " +
+    "then give three concrete options: soft (sharpen/update the intent and take the key next step), " +
+    "medium (cut scope down to the core), and hard (close to archive or drop it completely, and how to do so without breaking anything).",
 } as const;
