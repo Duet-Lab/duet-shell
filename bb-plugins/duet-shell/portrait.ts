@@ -1,13 +1,19 @@
 import { classicPaint, paints } from "./wardrobe.ts";
 
 /**
- * One look for every agent, whatever the source picture: a square of
- * PORTRAIT_GRID × PORTRAIT_GRID cells in PORTRAIT_TONES steps of the tab's hue.
- * A photo, a drawing and an emoji all pass through the same steps, so a new
- * agent fits the shelf the moment it has a picture or just an icon.
+ * Every portrait is a circle PORTRAIT_SIZE CSS pixels wide in PORTRAIT_TONES
+ * steps of the tab's hue. A photo, a drawing and an emoji are reduced to
+ * PORTRAIT_GRID × PORTRAIT_GRID cells, so a new agent fits the shelf the moment
+ * it has a picture or just an icon. Pixel art of exactly PORTRAIT_SIZE ×
+ * PORTRAIT_SIZE pixels is already drawn for the circle: each of its pixels
+ * stays a cell.
  */
+export const PORTRAIT_SIZE = 56;
 export const PORTRAIT_GRID = 28;
 export const PORTRAIT_TONES = 6;
+
+export const isPixelArt = (width: number, height: number): boolean =>
+  width === PORTRAIT_SIZE && height === PORTRAIT_SIZE;
 
 type Rgb = readonly [number, number, number];
 
@@ -64,6 +70,14 @@ export function quantize(brightness: ArrayLike<number>, size: number, tones = PO
     }
   }
   return out;
+}
+
+/**
+ * The tone nearest to each cell's brightness, for pixel art. Its author placed
+ * every pixel, so the contrast isn't stretched and no error is spread.
+ */
+export function nearestTones(brightness: ArrayLike<number>, tones = PORTRAIT_TONES): Uint8Array {
+  return Uint8Array.from(brightness, v => Math.round((1 - Math.min(1, Math.max(0, v))) * (tones - 1)));
 }
 
 /** RGBA pixels of the tone indices in the given ramp, ready for `ImageData`. */

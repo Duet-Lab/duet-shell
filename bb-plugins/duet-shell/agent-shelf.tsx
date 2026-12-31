@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { AgentSource } from "./agent-target";
 import type { rpcContract } from "./server";
-import { PORTRAIT_GRID, paintCells, quantize, toneRamp } from "./portrait";
+import { PORTRAIT_GRID, PORTRAIT_SIZE, isPixelArt, nearestTones, paintCells, quantize, toneRamp } from "./portrait";
 import { captionOf } from "./agent-caption";
 
 export const MANUAL = ":manual";
@@ -12,8 +12,10 @@ type Agent = { name: string; icon: string; portrait?: string | null; group?: str
 
 // Kept for the life of the window, so a form opened again shows its portraits at once.
 const portraitsBySource = new Map<string, Record<string, string>>();
-// Brightness cells per picture or icon: the tab's tone is applied on top, so a new tone costs nothing.
-const cellsBySource = new Map<string, number[]>();
+/** Tone indices of a portrait, `grid` cells a side. */
+type Cells = { grid: number; tones: Uint8Array };
+// Cells per picture or icon: the tab's hue is applied on top, so a new hue costs nothing.
+const cellsBySource = new Map<string, Cells>();
 /** How long the shelf waits for the portraits before it settles for the icons. */
 const PORTRAIT_WAIT_MS = 2500;
 
@@ -40,8 +42,27 @@ type Props = {
 
 const SAMPLE = PORTRAIT_GRID * 4;
 
-/** Brightness of a square sample of `source`, PORTRAIT_GRID cells a side, on white. */
-function sample(source: CanvasImageSource, width: number, height: number): number[] {
+/** Brightness of each pixel of a canvas, row by row. */
+function brightness(ctx: CanvasRenderingContext2D, side: number): number[] {
+  const { data } = ctx.getImageData(0, 0, side, side);
+  const out: number[] = [];
+  for (let i = 0; i < data.length; i += 4) out.push((0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255);
+  return out;
+}
+
+/** Pixel art cell for cell, on white. */
+function pixelArt(source: CanvasImageSource): Cells {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = PORTRAIT_SIZE;
+  const ctx = canvas.getContext("2d")!;
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, PORTRAIT_SIZE, PORTRAIT_SIZE);
+  ctx.drawImage(source, 0, 0);
+  return { grid: PORTRAIT_SIZE, tones: nearestTones(brightness(ctx, PORTRAIT_SIZE)) };
+}
+
+/** Any other picture: a square sample from its middle, PORTRAIT_GRID cells a side, on white. */
+function sample(source: CanvasImageSource, width: number, height: number): Cells {
   // Two steps down keep a large photo from aliasing into noise.
   const big = document.createElement("canvas");
   big.width = big.height = SAMPLE;
@@ -56,10 +77,7 @@ function sample(source: CanvasImageSource, width: number, height: number): numbe
   const sctx = small.getContext("2d")!;
   sctx.imageSmoothingQuality = "high";
   sctx.drawImage(big, 0, 0, PORTRAIT_GRID, PORTRAIT_GRID);
-  const { data } = sctx.getImageData(0, 0, PORTRAIT_GRID, PORTRAIT_GRID);
-  const out: number[] = [];
-  for (let i = 0; i < data.length; i += 4) out.push((0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255);
-  return out;
+  return { grid: PORTRAIT_GRID, tones: quantize(brightness(sctx, PORTRAIT_GRID), PORTRAIT_GRID) };
 }
 
 /** An agent without a picture still gets a portrait: its icon, or its initial, through the same steps. */
@@ -87,11 +105,11 @@ function Portrait({ agent, color }: { agent: Agent; color: string | null }) {
   const [drawn, setDrawn] = useState(false);
   useLayoutEffect(() => {
     let live = true;
-    const paint = (cells: number[]) => {
+    const paint = ({ grid, tones }: Cells) => {
       const ctx = canvas.current?.getContext("2d");
       if (!live || !ctx) return;
-      const pixels = paintCells(quantize(cells, PORTRAIT_GRID), toneRamp(color));
-      ctx.putImageData(new ImageData(pixels, PORTRAIT_GRID, PORTRAIT_GRID), 0, 0);
+      ctx.canvas.width = ctx.canvas.height = grid;
+      ctx.putImageData(new ImageData(paintCells(tones, toneRamp(color)), grid, grid), 0, 0);
       setDrawn(true);
     };
     const iconKey = `icon:${agent.icon || agent.name}`;
@@ -109,7 +127,8 @@ function Portrait({ agent, color }: { agent: Agent; color: string | null }) {
       const address = agent.portrait;
       const image = new Image();
       image.onload = () => {
-        cellsBySource.set(address, sample(image, image.naturalWidth, image.naturalHeight));
+        const { naturalWidth: width, naturalHeight: height } = image;
+        cellsBySource.set(address, isPixelArt(width, height) ? pixelArt(image) : sample(image, width, height));
         paint(cellsBySource.get(address)!);
       };
       image.onerror = () => { if (live) drawIcon(); };
@@ -117,8 +136,7 @@ function Portrait({ agent, color }: { agent: Agent; color: string | null }) {
     }
     return () => { live = false; };
   }, [agent.name, agent.icon, agent.portrait, color]);
-  return <canvas ref={canvas} className="das-portrait" data-drawn={drawn ? "" : undefined}
-    width={PORTRAIT_GRID} height={PORTRAIT_GRID} aria-hidden="true" />;
+  return <canvas ref={canvas} className="das-portrait" data-drawn={drawn ? "" : undefined} aria-hidden="true" />;
 }
 
 function Check() {
@@ -148,7 +166,7 @@ const css = `
   box-shadow: inset 0 0 0 1.75px var(--das-accent);
 }
 [data-duet-shelf] .das-face {
-  position: relative; width: ${PORTRAIT_GRID * 2}px; height: ${PORTRAIT_GRID * 2}px;
+  position: relative; width: ${PORTRAIT_SIZE}px; height: ${PORTRAIT_SIZE}px;
   border-radius: 50%; background: var(--das-ground);
 }
 [data-duet-shelf] .das-portrait {
